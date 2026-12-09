@@ -49,14 +49,18 @@ How TimeSet is polled depends on what the RPC allows (`TIMESET_SCAN`):
   per-chain negative cache (`.non_distributors.<chain>.json`), persisted to
   disk so the bot doesn't re-probe the same contracts on every restart.
   Point `STATE_DIR` at a mounted volume so the cache survives redeploys.
-- Many RPCs, publicnode included, refuse `eth_getLogs` without an address.
-  After 3 refusals in a row the chain switches to polling only the
-  distributors in the store (same as `TIMESET_SCAN=address`), in chunks of
-  `LOGS_ADDRESS_CHUNK` addresses, with TimeSet and Withdrawn fetched by the
-  same `eth_getLogs`. `/status` shows which mode each chain is in. In this
-  mode a distributor is only watched once the bot has seen its
-  `DistributorCreated` event — keep the state on a volume, and use
-  `BACKFILL_BLOCKS` to pick up distributors from before the bot started.
+- Many RPCs, publicnode included, answer that `eth_getLogs` needs an
+  address. The chain then polls only the distributors in the store (same as
+  `TIMESET_SCAN=address`), in chunks of `LOGS_ADDRESS_CHUNK` addresses, with
+  TimeSet and Withdrawn fetched by the same `eth_getLogs`, and tries the
+  whole-chain query again every hour. Other errors (timeouts, rate limits)
+  don't change the mode: the blocks are retried on the next poll, and only
+  after 3 failures in a row does the chain poll its known distributors for
+  10 minutes before trying again. `/status` shows which mode each chain is
+  in. While only known distributors are polled, a distributor is watched
+  once the bot has seen its `DistributorCreated` event — keep the state on a
+  volume, and use `BACKFILL_BLOCKS` to pick up distributors from before the
+  bot started.
 
 Withdrawn alerts only cover *confirmed* distributors — ones tied back to a
 factory `DistributorCreated` event, so their `owner` is known. Contracts
@@ -194,11 +198,11 @@ All settings are environment variables (see `.env.example`).
 | `BLOCK_LOOKBACK` | `20` | Blocks to scan on first run when no state file exists |
 | `MAX_BLOCK_RANGE` | `1000` | Blocks per poll and per `eth_getLogs` call (publicnode: at most `10000`). |
 | `CONFIRMATIONS` | `3` | Only scan blocks at least this many behind the head (reorgs, RPC backends trailing the head). |
-| `MIN_TOKEN_AMOUNT` | `30000` | Initial broadcast threshold (in token units); skip broadcast when funding amount is below this. Override at runtime via `/minamount`. Applies to DistributorCreated, TimeSet and Withdrawn alerts; a TimeSet with an unknown funding amount is treated as 0 and filtered out. `/check` always shows the result. Set to `0` to disable. |
+| `MIN_TOKEN_AMOUNT` | `30000` | Initial broadcast threshold (in token units); skip broadcast when funding amount is below this. Override at runtime via `/minamount`. Applies to DistributorCreated, TimeSet and Withdrawn alerts; a TimeSet whose funding amount can't be determined is broadcast anyway rather than dropped. `/check` always shows the result. Set to `0` to disable. |
 | `DISTRIBUTORS_FILE` | `.distributors.json` | Where the distributor → token map is persisted. |
 | `BACKFILL_BLOCKS` | `0` | One-shot scan on startup to populate the distributor store with pre-existing distributors. `0` = skip. |
-| `TIMESET_SCAN` | `auto` | `auto`: match TimeSet across the whole chain, switching to `address` after 3 refusals from the RPC. `address`: poll only the distributors in the store. |
-| `LOGS_ADDRESS_CHUNK` | `10` | Max addresses per `eth_getLogs` call when polling known distributors (publicnode: at most `10`). |
+| `TIMESET_SCAN` | `auto` | `auto`: match TimeSet across the whole chain; poll the distributors in the store instead while the RPC requires an address (re-checked hourly) or for 10 minutes after 3 failures in a row. `address`: always poll only the distributors in the store. |
+| `LOGS_ADDRESS_CHUNK` | `10` | Max addresses per `eth_getLogs` call when polling known distributors (publicnode: at most `10`). If the RPC refuses the count, the bot lowers it for the run and logs the value to use. |
 | `STATE_FILE` | `.bot_state.json` | Where to persist `last_block` |
 | `DEFAULT_LANG` | `zh` | Default UI language: `zh` or `en`. |
 | `USER_LANG_FILE` | `.user_lang.json` | Where per-user `/lang` choices are stored. |
@@ -256,8 +260,9 @@ What publicnode's limits mean for the bot:
   polling known distributors. Each poll costs `eth_blockNumber`, one
   `eth_getLogs` for the factories, and one per `LOGS_ADDRESS_CHUNK`
   distributors — about 16 calls for 133 distributors.
-- **At most 10 addresses per call**: keep `LOGS_ADDRESS_CHUNK` at `10`. More
-  is refused with HTTP 403.
+- **At most 10 addresses per call** (more is refused with HTTP 403): keep
+  `LOGS_ADDRESS_CHUNK` at `10`. A bigger value left over from an older
+  `.env` is lowered to 10 after the first refusal.
 - **At most 10,000 blocks per call**: keep `MAX_BLOCK_RANGE` ≤ `10000`.
 - **About 6 weeks of history**: older blocks need a paid token (HTTP 403,
   `Archive requests require a personal token`). If the saved block cursor is

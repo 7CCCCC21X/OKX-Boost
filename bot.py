@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 import requests
 from dotenv import load_dotenv
@@ -77,12 +78,30 @@ DEFAULT_DISPLAY_NAMES = {
 }
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+# Connection errors name the endpoint without a scheme: "Max retries exceeded
+# with url: /v2/<KEY> (Caused by ...)" and "HTTPSConnectionPool(host='...')".
+_URL_PATH_RE = re.compile(r"(\burl: )/[^\s'\"<>]*")
+_HOST_RE = re.compile(r"(\bhost=')[^']*(')")
+# A path segment or query value this long in an RPC URL is an API key
+# (Alchemy, Ankr, NodeReal, QuickNode... put theirs in the path).
+_URL_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{16,}")
 _REDACT_KEYS: list[str] = []
 
 
 def _register_redaction(secret: str) -> None:
     if secret and secret not in _REDACT_KEYS:
         _REDACT_KEYS.append(secret)
+
+
+def _register_url_secrets(url: str) -> None:
+    """Redact a key written straight into an RPC URL instead of passed via
+    {API_KEY} / RPC_API_KEY: long path segments and query values, and a
+    password."""
+    parts = urlsplit(url)
+    for token in _URL_TOKEN_RE.findall(f"{parts.path}?{parts.query}"):
+        _register_redaction(token)
+    if parts.password:
+        _register_redaction(parts.password)
 
 
 def _redact(text: str) -> str:
@@ -98,8 +117,10 @@ def _scrub_for_user(text: str) -> str:
     `requests` exceptions like ``403 Client Error: Forbidden for url:
     https://rpc.example.com/<KEY>`` would otherwise leak the endpoint
     and credential into a Telegram reply, which can be screenshotted.
+    Plain text: use `_error_for_user` for a Telegram (HTML) message.
     """
-    return _URL_RE.sub("<rpc>", _redact(text))
+    text = _URL_PATH_RE.sub(r"\1<rpc>", _URL_RE.sub("<rpc>", _redact(text)))
+    return _HOST_RE.sub(r"\1<rpc>\2", text)
 
 
 def _rpc_error_text(exc: BaseException) -> str:
@@ -119,6 +140,16 @@ def _rpc_error_text(exc: BaseException) -> str:
         if isinstance(err, dict) and err.get("message"):
             return f"HTTP {response.status_code}: {err['message']}"
     return str(exc)
+
+
+def _error_for_user(exc: BaseException, limit: int = 300) -> str:
+    """`exc` for a Telegram (HTML) message: the node's own message when there
+    is one, without RPC URLs or keys, cut to `limit` characters and escaped
+    (a bare "<rpc>" would make Telegram reject the whole message)."""
+    text = _scrub_for_user(_rpc_error_text(exc)) or type(exc).__name__
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
+    return html.escape(text, quote=False)
 
 
 def _clean_env_value(raw: str) -> str:
@@ -249,16 +280,20 @@ REVERSE_LOOKUP_BLOCKS = int(os.getenv("REVERSE_LOOKUP_BLOCKS", "200000"))
 
 # Cap on addresses sent in a single eth_getLogs call. publicnode rejects more
 # than 10 ("A maximum of 10 addresses is allowed"); raise it on an RPC that
-# takes bigger address arrays to cut the number of calls per poll.
+# takes bigger address arrays to cut the number of calls per poll. When the
+# RPC refuses the count anyway, the chain lowers it for the rest of the run
+# (see get_logs_chunked).
 LOGS_ADDRESS_CHUNK = max(1, int(os.getenv("LOGS_ADDRESS_CHUNK", "10")))
 
 # How TimeSet (claim window) events are found:
 #   auto    — query the TimeSet topic across the whole chain, which also catches
 #             distributors the bot never saw created (offline, before
 #             BACKFILL_BLOCKS, or from a factory not in FACTORY_ADDRESS). Many
-#             RPCs, publicnode included, refuse eth_getLogs without an address;
-#             after TIMESET_TOPIC_MAX_FAILURES refusals in a row the chain
-#             switches to `address` for the rest of the run.
+#             RPCs, publicnode included, answer that eth_getLogs needs an
+#             address: the chain then polls its known distributors instead and
+#             re-checks every TIMESET_TOPIC_REFUSED_PAUSE. Other errors retry
+#             the range; after TIMESET_TOPIC_MAX_FAILURES in a row the chain
+#             polls known distributors for TIMESET_TOPIC_PAUSE, then re-checks.
 #   address — query only the distributors in the store, LOGS_ADDRESS_CHUNK per
 #             call, in the same eth_getLogs as Withdrawn.
 TIMESET_SCAN = os.getenv("TIMESET_SCAN", "auto").strip().lower()
@@ -266,6 +301,8 @@ if TIMESET_SCAN not in ("auto", "address"):
     log.warning("TIMESET_SCAN=%r is not supported, falling back to 'auto'", TIMESET_SCAN)
     TIMESET_SCAN = "auto"
 TIMESET_TOPIC_MAX_FAILURES = 3
+TIMESET_TOPIC_PAUSE = 600.0
+TIMESET_TOPIC_REFUSED_PAUSE = 3600.0
 
 # After this many failed polls in a row, log a hint that the RPC probably
 # doesn't serve eth_getLogs (and repeat it every RPC_FAILURE_HINT_EVERY).
@@ -399,11 +436,16 @@ CATCHUP_PAUSE = 1.0
 class _ScanState:
     """Per-chain polling health, written by the monitor and read by /status."""
 
-    # Consecutive refusals of the whole-chain TimeSet query (TIMESET_SCAN=auto)
+    # Whole-chain TimeSet query (TIMESET_SCAN=auto): consecutive failures
+    # other than "address required", whether the RPC answered that an address
+    # is required, and the time.monotonic() until which only known
+    # distributors are polled (0 = not paused).
     topic_failures: int = 0
-    # Set once the RPC refused it TIMESET_TOPIC_MAX_FAILURES times in a row:
-    # TimeSet is then polled only for known distributors.
-    topic_scan_off: bool = False
+    topic_refused: bool = False
+    topic_paused_until: float = 0.0
+    # Addresses per eth_getLogs, once the RPC refused LOGS_ADDRESS_CHUNK
+    # (0 = LOGS_ADDRESS_CHUNK)
+    address_chunk: int = 0
     # Consecutive failed polls and the latest error (user-safe)
     poll_failures: int = 0
     last_error: str = ""
@@ -754,18 +796,66 @@ def distributor_count(ctx: ChainCtx) -> int:
         return len(_distributors.get(ctx.key) or {})
 
 
-def _chunked(seq: list[str], size: int):
-    for i in range(0, len(seq), size):
-        yield seq[i:i + size]
-
-
 def _log_position(raw: LogReceipt) -> tuple[int, int]:
     return int(raw["blockNumber"]), int(raw["logIndex"])
 
 
-def _log_key(raw: LogReceipt) -> tuple[str, int]:
-    """Identity of a log, used to skip logs already handled on a retry."""
-    return _to_hex(raw["transactionHash"]), int(raw["logIndex"])
+def _log_key(raw: LogReceipt) -> tuple[int, str, int]:
+    """Identity of a log, used to skip logs already handled on a retry.
+    Block number first, so `_forget_handled` can drop finished blocks."""
+    return int(raw["blockNumber"]), _to_hex(raw["transactionHash"]), int(raw["logIndex"])
+
+
+def _forget_handled(handled: set[tuple[int, str, int]], up_to_block: int) -> None:
+    """Drop the handled logs of blocks the monitor has finished with. Logs of
+    later blocks stay: a failed attempt may have alerted them already, and a
+    retry can end before them (an RPC backend reporting a lower head)."""
+    handled.difference_update([k for k in handled if k[0] <= up_to_block])
+
+
+# An RPC refusing the number of addresses in one eth_getLogs, like
+# publicnode's "A maximum of 10 addresses is allowed".
+_ADDRESS_LIMIT_RE = re.compile(
+    r"(?:max(?:imum)?|limit(?:ed)?|at most|up to)\D{0,12}?(\d+)\s*address", re.I,
+)
+_TOO_MANY_ADDRESSES_RE = re.compile(r"too many address", re.I)
+
+
+def _address_limit(err: str) -> int | None:
+    """When an RPC error refuses the number of addresses in an eth_getLogs,
+    the number it allows (0 when it doesn't say). None for other errors."""
+    m = _ADDRESS_LIMIT_RE.search(err)
+    if m:
+        return int(m.group(1))
+    return 0 if _TOO_MANY_ADDRESSES_RE.search(err) else None
+
+
+def _address_chunk(ctx: ChainCtx) -> int:
+    """Addresses per eth_getLogs on this chain."""
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        return state.address_chunk or LOGS_ADDRESS_CHUNK
+
+
+def _lower_address_chunk(ctx: ChainCtx, sent: int, exc: Exception) -> bool:
+    """After an eth_getLogs naming `sent` addresses failed with `exc`: if the
+    RPC refused that many addresses, send fewer from now on and return True
+    (the caller retries). False for any other error."""
+    limit = _address_limit(_rpc_error_text(exc)) if sent > 1 else None
+    if limit is None:
+        return False
+    size = limit if 0 < limit < sent else sent // 2
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        if state.address_chunk:
+            size = min(size, state.address_chunk)
+        state.address_chunk = size
+    log.warning(
+        "[%s] The RPC refused %d addresses in one eth_getLogs (%s); sending %d "
+        "per call from now on. Set LOGS_ADDRESS_CHUNK=%d to start there.",
+        ctx.key, sent, _scrub_for_user(_rpc_error_text(exc)), size, size,
+    )
+    return True
 
 
 def get_logs_chunked(
@@ -775,20 +865,29 @@ def get_logs_chunked(
     from_block: int,
     to_block: int,
 ) -> list[LogReceipt]:
-    """eth_getLogs over `addresses`, LOGS_ADDRESS_CHUNK addresses per call,
-    for logs whose topic0 is any of `topic0s`. Returns them in chain order.
+    """eth_getLogs over `addresses`, `_address_chunk` addresses per call, for
+    logs whose topic0 is any of `topic0s`. Returns them in chain order.
 
-    Raises on the first failed call rather than returning a partial result,
-    so a caller never advances past logs it didn't get to see.
+    When the RPC refuses the number of addresses, the chunk shrinks and the
+    call is retried. Any other failure raises rather than returning a partial
+    result, so a caller never advances past logs it didn't get to see.
     """
     out: list[LogReceipt] = []
-    for chunk in _chunked(addresses, LOGS_ADDRESS_CHUNK):
-        out.extend(ctx.w3.eth.get_logs({
-            "fromBlock": from_block,
-            "toBlock": to_block,
-            "address": chunk,
-            "topics": [topic0s],
-        }))
+    pending = list(addresses)
+    while pending:
+        chunk = pending[:_address_chunk(ctx)]
+        try:
+            out.extend(ctx.w3.eth.get_logs({
+                "fromBlock": from_block,
+                "toBlock": to_block,
+                "address": chunk,
+                "topics": [topic0s],
+            }))
+        except Exception as exc:  # noqa: BLE001
+            if not _lower_address_chunk(ctx, len(chunk), exc):
+                raise
+            continue
+        pending = pending[len(chunk):]
     out.sort(key=_log_position)
     return out
 
@@ -1960,7 +2059,7 @@ def check_transaction(ctx: ChainCtx, tx_hash: str, lang: str) -> str:
             tx=tx_hash, chain=chain_id, head=head_block,
         )
     except Exception as exc:  # noqa: BLE001
-        return t(lang, "rpc_error", err=_scrub_for_user(_rpc_error_text(exc)))
+        return t(lang, "rpc_error", err=_error_for_user(exc))
 
     if receipt is None:
         return t(lang, "check_pending", tx=tx_hash)
@@ -2092,7 +2191,7 @@ def _status_section(ctx: ChainCtx, lang: str) -> str:
     try:
         head_block = str(ctx.w3.eth.block_number)
     except Exception as exc:  # noqa: BLE001
-        head_block = f"err: {exc}"
+        head_block = f"err: {_error_for_user(exc)}"
     try:
         chain_id = str(ctx.w3.eth.chain_id)
     except Exception:  # noqa: BLE001
@@ -2101,15 +2200,21 @@ def _status_section(ctx: ChainCtx, lang: str) -> str:
         seen = LAST_BLOCK_SEEN.get(ctx.key, 0)
     state = _scan_state(ctx.key)
     with _scan_state_lock:
-        topic_off = state.topic_scan_off
+        paused_for = state.topic_paused_until - time.monotonic()
+        refused = state.topic_refused
+        chunk = state.address_chunk or LOGS_ADDRESS_CHUNK
         poll_failures = state.poll_failures
         last_error = state.last_error
-    if TIMESET_SCAN == "auto" and not topic_off:
+    if TIMESET_SCAN == "auto" and paused_for <= 0:
         timeset_mode = t(lang, "status_timeset_chain")
     else:
-        timeset_mode = t(lang, "status_timeset_known", chunk=LOGS_ADDRESS_CHUNK)
-        if topic_off:
-            timeset_mode += t(lang, "status_timeset_refused")
+        timeset_mode = t(lang, "status_timeset_known", chunk=chunk)
+        if TIMESET_SCAN == "auto":
+            timeset_mode += t(
+                lang,
+                "status_timeset_refused" if refused else "status_timeset_paused",
+                min=int(paused_for // 60) + 1,
+            )
     text = (
         f"<b>[{html.escape(ctx.display_name)}]</b>\n"
         f"  <b>{t(lang, 'status_factory')}:</b> <code>{ctx.factory_display}</code>\n"
@@ -2123,7 +2228,7 @@ def _status_section(ctx: ChainCtx, lang: str) -> str:
     if poll_failures:
         text += (
             f"\n  ⚠️ <b>{t(lang, 'status_poll_errors', n=poll_failures)}:</b> "
-            f"<code>{html.escape(last_error[:300])}</code>"
+            f"<code>{html.escape(last_error[:300], quote=False)}</code>"
         )
     return text
 
@@ -2674,7 +2779,7 @@ def handle_callback_query(
             result = check_transaction(ctx, tx_hash, lang)
         except Exception as exc:  # noqa: BLE001
             log.exception("check_transaction error: %s", exc)
-            result = t(lang, "rpc_error", err=_scrub_for_user(_rpc_error_text(exc)))
+            result = t(lang, "rpc_error", err=_error_for_user(exc))
         telegram_edit(chat_id, message_id, result)
         return
 
@@ -2769,7 +2874,7 @@ def _scan_range(
     ctx: ChainCtx,
     from_block: int,
     to_block: int,
-    handled: set[tuple[str, int]],
+    handled: set[tuple[int, str, int]],
 ) -> None:
     """Find and handle every event in blocks [from_block, to_block].
 
@@ -2818,20 +2923,34 @@ def _scan_range(
         _handle_distributor_logs(ctx, logs, handled)
 
 
+# An RPC answering that eth_getLogs must name an address, like publicnode's
+# "Please specify an address in your request".
+_ADDRESS_REQUIRED_RE = re.compile(
+    r"specify (?:an? |the )?address|address (?:is |are )?(?:required|mandatory)"
+    r"|requires? (?:an? )?address|must (?:specify|include|provide) (?:an? )?address",
+    re.I,
+)
+
+
 def _get_timeset_logs_by_topic(
     ctx: ChainCtx, from_block: int, to_block: int,
 ) -> list[LogReceipt] | None:
     """Query TimeSet across the whole chain by topic alone.
 
     Returns None when the chain should poll its known distributors instead:
-    TIMESET_SCAN=address, or the RPC refused this address-less query. A
-    refused range falls back to the known distributors; after
-    TIMESET_TOPIC_MAX_FAILURES refusals in a row the chain stops trying for
-    the rest of the run (publicnode, for one, requires an address).
+    TIMESET_SCAN=address, or the whole-chain query is paused. An RPC that
+    answers that an address is required (publicnode does) pauses it for
+    TIMESET_TOPIC_REFUSED_PAUSE. Any other error (timeout, rate limit...) is
+    raised so the whole range is retried and no claim window is skipped; only
+    after TIMESET_TOPIC_MAX_FAILURES in a row does the range fall back to the
+    known distributors, pausing the query for TIMESET_TOPIC_PAUSE.
     """
-    state = _scan_state(ctx.key)
-    if TIMESET_SCAN != "auto" or state.topic_scan_off:
+    if TIMESET_SCAN != "auto":
         return None
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        if time.monotonic() < state.topic_paused_until:
+            return None
     try:
         logs = ctx.w3.eth.get_logs({
             "fromBlock": from_block,
@@ -2839,35 +2958,50 @@ def _get_timeset_logs_by_topic(
             "topics": [TIMESET_TOPIC],
         })
     except Exception as exc:  # noqa: BLE001
-        err = _scrub_for_user(_rpc_error_text(exc)) or type(exc).__name__
+        text = _rpc_error_text(exc)
+        err = _scrub_for_user(text) or type(exc).__name__
+        if _ADDRESS_REQUIRED_RE.search(text):
+            with _scan_state_lock:
+                first = not state.topic_refused
+                state.topic_refused = True
+                state.topic_failures = 0
+                state.topic_paused_until = time.monotonic() + TIMESET_TOPIC_REFUSED_PAUSE
+            log.log(
+                logging.WARNING if first else logging.DEBUG,
+                "[%s] The RPC requires an address in eth_getLogs (%s): TimeSet "
+                "is polled only for the %d distributors in the store, so claim "
+                "windows of distributors the bot never saw created are missed. "
+                "Re-checking the whole-chain query in %d min.",
+                ctx.key, err, distributor_count(ctx), TIMESET_TOPIC_REFUSED_PAUSE // 60,
+            )
+            return None
         with _scan_state_lock:
+            state.topic_refused = False
             state.topic_failures += 1
             failures = state.topic_failures
             if failures >= TIMESET_TOPIC_MAX_FAILURES:
-                state.topic_scan_off = True
-        if failures >= TIMESET_TOPIC_MAX_FAILURES:
-            log.warning(
-                "[%s] The RPC refused the whole-chain TimeSet query %d times "
-                "in a row (%s). TimeSet is now polled only for the %d "
-                "distributors in the store, so claim windows of distributors "
-                "from a factory missing from FACTORY_ADDRESS won't be seen.",
-                ctx.key, failures, err, distributor_count(ctx),
-            )
-        else:
-            log.warning(
-                "[%s] Whole-chain TimeSet query failed (%d/%d): %s — polling "
-                "known distributors for blocks %s-%s",
-                ctx.key, failures, TIMESET_TOPIC_MAX_FAILURES, err,
-                from_block, to_block,
-            )
+                state.topic_paused_until = time.monotonic() + TIMESET_TOPIC_PAUSE
+        if failures < TIMESET_TOPIC_MAX_FAILURES:
+            # Most likely transient: fail the poll so the whole range is
+            # retried, rather than skip the range's claim windows.
+            raise
+        log.warning(
+            "[%s] The whole-chain TimeSet query failed %d times in a row (%s): "
+            "polling the %d known distributors for blocks %s-%s and for the "
+            "next %d min.",
+            ctx.key, failures, err, distributor_count(ctx), from_block, to_block,
+            TIMESET_TOPIC_PAUSE // 60,
+        )
         return None
     with _scan_state_lock:
         state.topic_failures = 0
+        state.topic_refused = False
+        state.topic_paused_until = 0.0
     return logs
 
 
 def _handle_distributor_logs(
-    ctx: ChainCtx, logs: list[LogReceipt], handled: set[tuple[str, int]],
+    ctx: ChainCtx, logs: list[LogReceipt], handled: set[tuple[int, str, int]],
 ) -> None:
     """Dispatch TimeSet / Withdrawn logs (in chain order) to their handlers."""
     timeset_topic = TIMESET_TOPIC.lower()
@@ -2887,7 +3021,7 @@ def _handle_distributor_logs(
                 handle_withdrawn(ctx, raw)
         except Exception as exc:  # noqa: BLE001
             log.exception(
-                "[%s] Error handling log %s#%s: %s", ctx.key, key[0], key[1], exc,
+                "[%s] Error handling log %s#%s: %s", ctx.key, key[1], key[2], exc,
             )
         handled.add(key)
 
@@ -2920,7 +3054,8 @@ def _record_poll_failure(ctx: ChainCtx, exc: Exception, last_block: int) -> None
             "exceeded' to every one), point %s_RPC_URL at an endpoint that "
             "serves it — for BSC: %s. If that block is older than the RPC's "
             "log history (publicnode keeps about 6 weeks), send /skip %s to "
-            "resume from the head.",
+            "resume from the head. If it refuses the block range, lower "
+            "MAX_BLOCK_RANGE (publicnode: at most 10000).",
             ctx.key, failures, err, last_block, ctx.key.upper(), DEFAULT_BSC_RPC,
             ctx.key,
         )
@@ -2947,9 +3082,9 @@ def chain_monitor(ctx: ChainCtx) -> None:
 
     log.info("[%s] Tracking %d distributors at startup", ctx.key, distributor_count(ctx))
 
-    # Logs already handled in the range currently being (re)tried, so a poll
-    # that fails halfway never sends the same alert twice when it is retried.
-    handled: set[tuple[str, int]] = set()
+    # Logs already handled in blocks past last_block: a poll that fails
+    # halfway never sends the same alert twice when its blocks are retried.
+    handled: set[tuple[int, str, int]] = set()
     while True:
         interval = get_poll_interval()
         try:
@@ -2963,7 +3098,7 @@ def chain_monitor(ctx: ChainCtx) -> None:
                 )
                 last_block = safe_head
                 save_last_block(ctx, last_block)
-                handled.clear()
+                _forget_handled(handled, last_block)
                 with LAST_BLOCK_LOCK:
                     LAST_BLOCK_SEEN[ctx.key] = last_block
                 time.sleep(interval)
@@ -2978,7 +3113,7 @@ def chain_monitor(ctx: ChainCtx) -> None:
 
             last_block = to_block
             save_last_block(ctx, last_block)
-            handled.clear()
+            _forget_handled(handled, last_block)
             with LAST_BLOCK_LOCK:
                 LAST_BLOCK_SEEN[ctx.key] = last_block
             _record_poll_ok(ctx)
@@ -3128,6 +3263,7 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
         )
         return None
     rpc_url = rpc_template.replace("{API_KEY}", api_key) if api_key else rpc_template
+    _register_url_secrets(rpc_url)
 
     factory_raw = _chain_env(
         key, "FACTORY_ADDRESS",

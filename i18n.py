@@ -163,7 +163,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_timeset": "TimeSet scan",
         "status_timeset_chain": "whole chain (by topic)",
         "status_timeset_known": "known distributors ({chunk} addresses per query)",
-        "status_timeset_refused": " — the RPC refused the whole-chain query",
+        "status_timeset_refused": " — the RPC requires an address; whole-chain query re-checked in {min} min",
+        "status_timeset_paused": " — whole-chain query failing; retrying in {min} min",
         "status_poll_errors": "{n} failed polls in a row",
         "status_uptime": "Uptime",
         "status_interval": "Poll interval",
@@ -198,8 +199,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Current: <b>{current}</b>\n"
             "\n"
             "Broadcasts (new round / claim time / withdrawal) whose funding "
-            "amount is below this are hidden. A claim-time alert with an "
-            "unknown amount counts as 0 and is hidden too.\n"
+            "amount is below this are hidden. A claim-time alert whose "
+            "amount can't be determined is still sent.\n"
             "\n"
             "Send <code>/minamount &lt;value&gt;</code> to change it, "
             "e.g. <code>/minamount 30000</code>, <code>/minamount 30k</code>, "
@@ -400,7 +401,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_timeset": "TimeSet 扫描",
         "status_timeset_chain": "全链按 topic 查询",
         "status_timeset_known": "仅查已记录的 distributor(每次 {chunk} 个地址)",
-        "status_timeset_refused": "(RPC 不支持全链查询,已自动切换)",
+        "status_timeset_refused": " — RPC 要求指定地址,{min} 分钟后再试全链查询",
+        "status_timeset_paused": " — 全链查询连续失败,{min} 分钟后重试",
         "status_poll_errors": "连续 {n} 次轮询失败",
         "status_uptime": "运行时长",
         "status_interval": "查询频率",
@@ -435,7 +437,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "当前: <b>{current}</b>\n"
             "\n"
             "新建分发 / 设置领取时间 / 撤回 等推送,若金额低于此值将不显示。"
-            "设置领取时间的消息若金额未知,按 0 处理,同样不显示。\n"
+            "设置领取时间的消息若无法确定金额,仍会推送。\n"
             "\n"
             "发送 <code>/minamount &lt;值&gt;</code> 修改,"
             "例如 <code>/minamount 30000</code>、<code>/minamount 30k</code>,"
