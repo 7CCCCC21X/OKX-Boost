@@ -193,10 +193,15 @@ will pick them up out of the box.
    TELEGRAM_ADMINS=11111111
    ```
 
-   Optionally override `RPC_URL`, `FACTORY_ADDRESS`, etc. Leaving
-   `BSC_RPC_URL` / `RPC_URL` unset uses `https://bsc-rpc.publicnode.com`; if
-   one of them still points at a `bsc-dataseed` node, change or delete it —
-   those nodes reject `eth_getLogs`, so the bot would get no alerts.
+   Optionally set `CHAINS` (`bsc`, `eth` and `base` need nothing else) and
+   override `BSC_RPC_URL`, `FACTORY_ADDRESS`, etc. Leaving a chain's RPC
+   unset uses its free publicnode endpoint; if `BSC_RPC_URL` / `RPC_URL`
+   still points at a `bsc-dataseed` node, change or delete it — those nodes
+   reject `eth_getLogs`, so the bot would get no alerts. If the RPC you set
+   refuses its API key (wrong, expired or missing — Ankr answers
+   `401 API key not found`), the bot runs that chain on its free default
+   instead, sends the admins a private message and shows it in `/status`:
+   fix the key and redeploy to switch back, or delete the variable.
 3. **Persist last-processed block across restarts (recommended).** Railway's
    filesystem is ephemeral. Attach a volume to the service (e.g. mounted at
    `/data`) and set:
@@ -233,9 +238,10 @@ All settings are environment variables (see `.env.example`).
 | `CLAIM_END_REMINDER` | `1h` | How long before a claim window closes the `end` reminder goes out. |
 | `HEALTH_FAILURE_ALERT` | `15m` | Tell the admins when a chain's polls have been failing this long (and when it recovers). `0` = never. |
 | `HEALTH_IDLE_ALERT` | `7d` | Tell the admins when a chain has seen no Boost event for this long. `0` = never. |
-| `<CHAIN>_CHART_URL` | bsc: `https://web3.okx.com/token/bsc/{token}` | Price-chart page behind the "📈 K线 Chart" alert button (`{token}` = token contract). Empty hides the button. |
-| `RPC_URL` | `https://bsc-rpc.publicnode.com` | Any EVM JSON-RPC endpoint that serves `eth_getLogs`. Use `{API_KEY}` placeholder for templating. |
-| `RPC_API_KEY` | — | Optional. Substituted into `RPC_URL` wherever `{API_KEY}` appears. |
+| `<CHAIN>_CHART_URL` | `https://web3.okx.com/token/<bsc\|ethereum\|base>/{token}` | Price-chart page behind the "📈 K线 Chart" alert button (`{token}` = token contract). Empty hides the button. |
+| `CHAINS` | `bsc` | Comma-separated chains to watch. `bsc`, `eth` and `base` work with no other setting (the Boost factories are at the same addresses on all three); other chains need `<CHAIN>_RPC_URL` and explorer URLs. |
+| `<CHAIN>_RPC_URL` (`RPC_URL` for bsc) | bsc: `https://bsc-rpc.publicnode.com`, eth: `https://ethereum-rpc.publicnode.com`, base: `https://base-rpc.publicnode.com` | Any EVM JSON-RPC endpoint that serves `eth_getLogs`. Use `{API_KEY}` placeholder for templating. One that refuses its API key at startup is replaced by the chain's free default, and the admins are told. |
+| `<CHAIN>_RPC_API_KEY` (`RPC_API_KEY` for bsc) | — | Optional. Substituted into the RPC URL wherever `{API_KEY}` appears. |
 | `FACTORY_ADDRESS` | `0x000310fa…EAfD3,0x00306cEF…3FC0` | Factory contract(s) to watch. Comma-separate to track several factories at once. |
 | `POLL_INTERVAL` | `180` | Default seconds between polls. Override at runtime via `/interval`. |
 | `MIN_POLL_INTERVAL` | `5` | Lower bound for `/interval`. |
@@ -255,7 +261,7 @@ All settings are environment variables (see `.env.example`).
 | `SUBSCRIBERS_FILE` | `.subscribers.json` | Where extra `/activate`-d chats are stored. |
 | `FOOTER_BTN1_TEXT` / `FOOTER_BTN1_URL` | OKX rebate contact | Inline-button card appended to every broadcast. |
 | `FOOTER_BTN2_TEXT` / `FOOTER_BTN2_URL` | Dune dashboard | Inline-button card appended to every broadcast. |
-| `EXPLORER_TX` / `EXPLORER_ADDR` / `EXPLORER_TOKEN` | bscscan | URL prefixes used in messages |
+| `<CHAIN>_EXPLORER_TX` / `_ADDR` / `_TOKEN` (bare for bsc) | bscscan / etherscan / basescan | URL prefixes used in messages |
 
 ## RPC providers
 
@@ -281,6 +287,14 @@ Tested URL templates:
 | GetBlock | `https://go.getblock.io/{API_KEY}` |
 | NodeReal | `https://bsc-mainnet.nodereal.io/v1/{API_KEY}` |
 | publicnode (default) | `https://bsc-rpc.publicnode.com` (no key) |
+
+Ankr no longer answers without a key (`You must authenticate your request
+with an API key`), and a key it doesn't know gets `401 API key not found`.
+When the RPC you set refuses its key like that at startup, the bot logs the
+node's reason and the variable to fix, runs the chain on its free default
+(bsc, eth and base have one), sends the admins a private message and notes
+it in `/status`, instead of skipping the chain — or exiting, when it was the
+only one.
 
 ### Free BSC RPCs (tested 2026-12)
 

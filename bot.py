@@ -62,24 +62,46 @@ DEFAULT_FACTORIES = [
     "0x00306cEFc385c8767cA580913a3F88319a343FC0",
 ]
 DEFAULT_FACTORY = ",".join(DEFAULT_FACTORIES)
-# Free, keyless and the only public BSC endpoint that serves eth_getLogs
-# reliably (the official bsc-dataseed nodes answer every eth_getLogs with
-# "limit exceeded"). Its limits shape the log polling below: at most 10
-# addresses and 10,000 blocks per eth_getLogs, and an address is required.
-DEFAULT_BSC_RPC = "https://bsc-rpc.publicnode.com"
-DEFAULT_BSC_EXPLORERS = {
-    "tx": "https://bscscan.com/tx/",
-    "addr": "https://bscscan.com/address/",
-    "token": "https://bscscan.com/token/",
+# Free, keyless RPCs: used when <CHAIN>_RPC_URL is not set, and instead of
+# one that refuses its API key (see _build_chain_ctx). publicnode is the only
+# public BSC endpoint that serves eth_getLogs reliably (the official
+# bsc-dataseed nodes answer every eth_getLogs with "limit exceeded"). Its
+# limits shape the log polling below: at most 10 addresses and 10,000 blocks
+# per eth_getLogs, and an address is required. The Boost factories are
+# deployed at the same addresses on Ethereum and Base.
+DEFAULT_RPCS = {
+    "bsc": "https://bsc-rpc.publicnode.com",
+    "eth": "https://ethereum-rpc.publicnode.com",
+    "base": "https://base-rpc.publicnode.com",
+}
+DEFAULT_EXPLORERS = {
+    "bsc": {
+        "tx": "https://bscscan.com/tx/",
+        "addr": "https://bscscan.com/address/",
+        "token": "https://bscscan.com/token/",
+    },
+    "eth": {
+        "tx": "https://etherscan.io/tx/",
+        "addr": "https://etherscan.io/address/",
+        "token": "https://etherscan.io/token/",
+    },
+    "base": {
+        "tx": "https://basescan.org/tx/",
+        "addr": "https://basescan.org/address/",
+        "token": "https://basescan.org/token/",
+    },
 }
 # Token page with a price chart, linked from every alert ({token} = the token
 # contract). <CHAIN>_CHART_URL overrides it; set it empty to drop the button.
 DEFAULT_CHART_URLS = {
     "bsc": "https://web3.okx.com/token/bsc/{token}",
+    "eth": "https://web3.okx.com/token/ethereum/{token}",
+    "base": "https://web3.okx.com/token/base/{token}",
 }
 DEFAULT_DISPLAY_NAMES = {
     "bsc": "BSC",
     "eth": "Ethereum",
+    "base": "Base",
     "arb": "Arbitrum",
     "polygon": "Polygon",
     "op": "Optimism",
@@ -142,12 +164,38 @@ def _rpc_error_text(exc: BaseException) -> str:
     response = getattr(exc, "response", None)
     if isinstance(exc, requests.HTTPError) and response is not None:
         try:
-            err = response.json().get("error")
-        except (ValueError, AttributeError):
-            err = None
+            body = response.json()
+        except ValueError:
+            body = None
+        err = body.get("error") if isinstance(body, dict) else None
         if isinstance(err, dict) and err.get("message"):
             return f"HTTP {response.status_code}: {err['message']}"
+        # Ankr: {"error": "message: API key not found, ..."}; others put a
+        # bare message, or plain text, in the body.
+        if isinstance(err, str) and err.strip():
+            return f"HTTP {response.status_code}: {err.strip()}"
+        if isinstance(body, dict) and isinstance(body.get("message"), str):
+            return f"HTTP {response.status_code}: {body['message'].strip()}"
+        text = (getattr(response, "text", "") or "").strip()
+        if body is None and text and len(text) <= 200 and not text.startswith("<"):
+            return f"HTTP {response.status_code}: {text}"
     return str(exc)
+
+
+# The RPC refused the request for want of a (valid) API key or access, as
+# opposed to being down, slow or rate-limiting
+_RPC_KEY_REFUSED_RE = re.compile(
+    r"unauthori[sz]ed|api[ _-]?key|access key|authenticat|invalid (?:key|token)"
+    r"|project id|forbidden|access denied|permission denied|not allowed|whitelist",
+    re.I,
+)
+
+
+def _is_key_refusal(exc: BaseException) -> bool:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (401, 403):
+        return True
+    return bool(_RPC_KEY_REFUSED_RE.search(_rpc_error_text(exc)))
 
 
 def _error_for_user(exc: BaseException, limit: int = 300) -> str:
@@ -242,6 +290,9 @@ class ChainCtx:
     chart_url: str = ""
     # Host of the RPC endpoint (no path or key), to tell the user about its limits
     rpc_host: str = ""
+    # The variable whose RPC refused its key, when the free default is used
+    # instead ("" when the configured RPC, or the default, is used as such)
+    rpc_fallback_from: str = ""
 
     @property
     def health_file(self) -> Path:
@@ -2555,6 +2606,17 @@ def notify_admins(key: str, **kwargs: Any) -> None:
         telegram_send(admin, render(get_user_lang(admin)))
 
 
+# (i18n key, kwargs) for the admins about how the chains came up, e.g. an
+# RPC that refused its key; sent by main() once the bot is set up.
+_STARTUP_NOTICES: list[tuple[str, dict[str, Any]]] = []
+
+
+def send_startup_notices() -> None:
+    while _STARTUP_NOTICES:
+        key, kwargs = _STARTUP_NOTICES.pop(0)
+        notify_admins(key, **kwargs)
+
+
 def check_idle_chains(chains: dict[str, ChainCtx], now: float | None = None) -> None:
     """Tell the admins about a chain that has been quiet for
     HEALTH_IDLE_ALERT, once per HEALTH_IDLE_ALERT of quiet."""
@@ -2789,6 +2851,11 @@ def _status_section(ctx: ChainCtx, lang: str) -> str:
         f"<code>{distributor_count(ctx)}</code>\n"
         f"  <b>{t(lang, 'status_timeset')}:</b> {timeset_mode}"
     )
+    if ctx.rpc_fallback_from:
+        text += "\n  " + t(
+            lang, "status_rpc_fallback",
+            rpc=html.escape(ctx.rpc_host), env=ctx.rpc_fallback_from,
+        )
     if poll_failures:
         text += (
             f"\n  ⚠️ <b>{t(lang, 'status_poll_errors', n=poll_failures)}:</b> "
@@ -3854,22 +3921,32 @@ def _record_poll_failure(ctx: ChainCtx, exc: Exception, last_block: int) -> None
     if failures == RPC_FAILURE_HINT_AFTER or (
         failures > RPC_FAILURE_HINT_AFTER and failures % RPC_FAILURE_HINT_EVERY == 0
     ):
+        default_rpc = DEFAULT_RPCS.get(ctx.key, "")
         log.error(
             "[%s] %d polls in a row have failed (last error: %s); alerts are "
             "held after block %s until one succeeds. If the RPC rejects "
             "eth_getLogs (the official bsc-dataseed nodes answer 'limit "
             "exceeded' to every one), point %s_RPC_URL at an endpoint that "
-            "serves it — for BSC: %s. If that block is older than the RPC's "
+            "serves it%s. If that block is older than the RPC's "
             "log history (publicnode keeps about 6 weeks), send /skip %s to "
             "resume from the head. If it refuses the block range, lower "
             "MAX_BLOCK_RANGE (publicnode: at most 10000).",
-            ctx.key, failures, err, last_block, ctx.key.upper(), DEFAULT_BSC_RPC,
+            ctx.key, failures, err, last_block, ctx.key.upper(),
+            f", or delete it to use the free {default_rpc}" if default_rpc else "",
             ctx.key,
         )
 
 
 def chain_monitor(ctx: ChainCtx) -> None:
-    head = ctx.w3.eth.block_number
+    while True:
+        try:
+            head = ctx.w3.eth.block_number
+            break
+        except Exception as exc:  # noqa: BLE001
+            # A worker that dies stops the whole bot: keep trying instead
+            # (the admins hear about it after HEALTH_FAILURE_ALERT).
+            _record_poll_failure(ctx, exc, load_last_block(ctx, default=0))
+            time.sleep(get_poll_interval())
     safe_head = max(0, head - CONFIRMATIONS)
     last_block = load_last_block(ctx, default=max(0, safe_head - BLOCK_LOOKBACK))
     with LAST_BLOCK_LOCK:
@@ -4004,13 +4081,15 @@ RPC_CONNECT_ATTEMPTS = int(os.getenv("RPC_CONNECT_ATTEMPTS", "3"))
 RPC_CONNECT_BACKOFF = float(os.getenv("RPC_CONNECT_BACKOFF", "2"))
 
 
-def _connect_with_retry(key: str, rpc_url: str) -> Web3 | None:
-    """Try to connect; return the Web3 on success or None on failure.
+def _connect_with_retry(key: str, rpc_url: str) -> tuple[Web3 | None, str, bool]:
+    """Try to connect: (the Web3 or None, the last error, whether the RPC
+    refused the request for want of a valid API key).
 
     Calls `eth.chain_id` rather than `is_connected()` so the actual RPC
     error (HTTP status, body) is preserved in the log message — many
     hosted RPCs (Ankr free tier, etc.) return 403/429/maintenance pages
-    that `is_connected()` swallows into a bare False.
+    that `is_connected()` swallows into a bare False. A refused key is not
+    retried: it won't be accepted a few seconds later either.
     """
     last_err = ""
     for attempt in range(1, RPC_CONNECT_ATTEMPTS + 1):
@@ -4031,6 +4110,8 @@ def _connect_with_retry(key: str, rpc_url: str) -> Web3 | None:
             chain_id = w3.eth.chain_id
         except Exception as exc:  # noqa: BLE001
             last_err = _scrub_for_user(_rpc_error_text(exc)) or type(exc).__name__
+            if _is_key_refusal(exc):
+                return None, last_err, True
             log.warning(
                 "[%s] RPC connect attempt %d/%d failed: %s",
                 key, attempt, RPC_CONNECT_ATTEMPTS, last_err,
@@ -4042,12 +4123,25 @@ def _connect_with_retry(key: str, rpc_url: str) -> Web3 | None:
             "[%s] Connected (chain id=%s) to RPC: %s",
             key, chain_id, _redact(rpc_url),
         )
-        return w3
+        return w3, "", False
     log.error(
         "[%s] Cannot reach RPC at %s after %d attempts: %s",
         key, _redact(rpc_url), RPC_CONNECT_ATTEMPTS, last_err,
     )
-    return None
+    return None, last_err, False
+
+
+def _env_source(key: str, suffix: str, legacy: bool) -> str:
+    """The variable `_chain_env` takes <SUFFIX> from: <KEY>_<SUFFIX>, or the
+    bare legacy one when only that is set."""
+    name = f"{key.upper()}_{suffix}"
+    if (
+        legacy
+        and not _clean_env_value(os.getenv(name, ""))
+        and _clean_env_value(os.getenv(suffix, ""))
+    ):
+        return suffix
+    return name
 
 
 def _build_chain_ctx(key: str) -> ChainCtx | None:
@@ -4062,25 +4156,25 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
         return None
     legacy = key == "bsc"
 
-    rpc_template = _chain_env(
-        key, "RPC_URL",
-        legacy_fallback=legacy,
-        default=DEFAULT_BSC_RPC if legacy else "",
-    )
-    if not rpc_template:
+    # The configured RPC, if any; the chain's free default otherwise, and
+    # also when the configured one refuses its API key (or has none).
+    default_rpc = DEFAULT_RPCS.get(key, "")
+    url_var = _env_source(key, "RPC_URL", legacy)
+    key_var = _env_source(key, "RPC_API_KEY", legacy)
+    rpc_template = _chain_env(key, "RPC_URL", legacy_fallback=legacy)
+    if not rpc_template and not default_rpc:
         log.error("[%s] No RPC URL configured — set %s_RPC_URL", key, key.upper())
         return None
     api_key = _chain_env(key, "RPC_API_KEY", legacy_fallback=legacy)
     if api_key:
         _register_redaction(api_key)
-    if "{API_KEY}" in rpc_template and not api_key:
-        log.error(
-            "[%s] %s_RPC_URL contains {API_KEY} placeholder but %s_RPC_API_KEY is empty",
-            key, key.upper(), key.upper(),
-        )
-        return None
-    rpc_url = rpc_template.replace("{API_KEY}", api_key) if api_key else rpc_template
-    _register_url_secrets(rpc_url)
+    missing_key = "{API_KEY}" in rpc_template and not api_key
+    rpc_url = ""
+    if rpc_template and not missing_key:
+        rpc_url = rpc_template.replace("{API_KEY}", api_key) if api_key else rpc_template
+        _register_url_secrets(rpc_url)
+    # Where the key lives: in the URL itself, or in the API key variable
+    fix_var = key_var if "{API_KEY}" in rpc_template else url_var
 
     factory_raw = _chain_env(
         key, "FACTORY_ADDRESS",
@@ -4103,20 +4197,21 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
         log.error("[%s] No valid FACTORY_ADDRESS configured", key)
         return None
 
+    explorers = DEFAULT_EXPLORERS.get(key, {})
     explorer_tx = _chain_env(
         key, "EXPLORER_TX",
         legacy_fallback=legacy,
-        default=DEFAULT_BSC_EXPLORERS["tx"] if legacy else "",
+        default=explorers.get("tx", ""),
     )
     explorer_addr = _chain_env(
         key, "EXPLORER_ADDR",
         legacy_fallback=legacy,
-        default=DEFAULT_BSC_EXPLORERS["addr"] if legacy else "",
+        default=explorers.get("addr", ""),
     )
     explorer_token = _chain_env(
         key, "EXPLORER_TOKEN",
         legacy_fallback=legacy,
-        default=DEFAULT_BSC_EXPLORERS["token"] if legacy else "",
+        default=explorers.get("token", ""),
     )
     if not (explorer_tx and explorer_addr and explorer_token):
         log.warning(
@@ -4138,9 +4233,45 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
     if chart_url and "{token}" not in chart_url:
         chart_url += "{token}"
 
-    w3 = _connect_with_retry(key, rpc_url)
+    w3: Web3 | None = None
+    refusal = ""  # why the configured RPC can't be used: its key
+    if rpc_url:
+        w3, err, key_refused = _connect_with_retry(key, rpc_url)
+        if w3 is None and not key_refused:
+            return None
+        refusal = err if w3 is None else ""
+    elif missing_key:
+        refusal = f"{{API_KEY}} in {url_var} but {key_var} is empty"
+    fallback_from = ""
     if w3 is None:
-        return None
+        if refusal:
+            why = (
+                f"[{key}] The RPC in {url_var} refused the request ({refusal}): "
+                f"its API key is wrong, expired or missing."
+            )
+            if not default_rpc:
+                log.error("%s Fix the key in %s and redeploy.", why, fix_var)
+                return None
+            log.error(
+                "%s Using the free %s instead. Fix the key in %s and redeploy "
+                "to switch back, or delete %s to stay on the free one.",
+                why, default_rpc, fix_var, url_var,
+            )
+            fallback_from = url_var
+        else:
+            log.info("[%s] %s not set: using the free %s", key, url_var, default_rpc)
+        w3, _err, _refused = _connect_with_retry(key, default_rpc)
+        if w3 is None:
+            return None
+        rpc_url = default_rpc
+        if fallback_from:
+            _STARTUP_NOTICES.append(("rpc_fallback", {
+                "chain": html.escape(display_name),
+                "env": url_var,
+                "fix": fix_var,
+                "err": html.escape(refusal[:300], quote=False),
+                "rpc": default_rpc,
+            }))
 
     # The decoder contracts only need a valid address to bind the ABI; log
     # decoding (process_log) is address-independent, so the first factory is
@@ -4175,6 +4306,7 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
         non_distributors_file=non_distributors_file,
         chart_url=chart_url,
         rpc_host=(urlsplit(rpc_url).hostname or "").lower(),
+        rpc_fallback_from=fallback_from,
     )
 
 
@@ -4238,6 +4370,7 @@ def main() -> None:
         _load_non_distributors_for(ctx)
         _load_reminders_for(ctx)
         _load_health_for(ctx)
+    send_startup_notices()
 
     telegram_set_my_commands()
 
