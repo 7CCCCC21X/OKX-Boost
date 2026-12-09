@@ -8,8 +8,11 @@ Two background workers run side by side:
    from the factory and pushes alerts to `TELEGRAM_CHAT_ID`.
 2. Telegram listener — long-polls `getUpdates` and serves commands
    (`/menu`, `/check`, `/status`, `/lang`, `/help`, `/id`) plus inline
-   button callbacks. Only Telegram user IDs in `TELEGRAM_WHITELIST` get
-   replies. Each user has their own zh/en preference.
+   button callbacks. `TELEGRAM_WHITELIST` limits who may use the bot and
+   `TELEGRAM_ADMINS` who may change its settings. Each user has their own
+   zh/en preference.
+3. Housekeeping — claim-window reminders to the broadcast targets and
+   health alerts to the admins.
 """
 
 from __future__ import annotations
@@ -68,6 +71,11 @@ DEFAULT_BSC_EXPLORERS = {
     "tx": "https://bscscan.com/tx/",
     "addr": "https://bscscan.com/address/",
     "token": "https://bscscan.com/token/",
+}
+# Token page with a price chart, linked from every alert ({token} = the token
+# contract). <CHAIN>_CHART_URL overrides it; set it empty to drop the button.
+DEFAULT_CHART_URLS = {
+    "bsc": "https://web3.okx.com/token/bsc/{token}",
 }
 DEFAULT_DISPLAY_NAMES = {
     "bsc": "BSC",
@@ -152,6 +160,33 @@ def _error_for_user(exc: BaseException, limit: int = 300) -> str:
     return html.escape(text, quote=False)
 
 
+# RPC failures worth explaining in plain words to whoever ran /check
+_RPC_HISTORY_RE = re.compile(
+    r"archive|missing trie node|pruned|historical state|state (?:is )?not available", re.I,
+)
+_RPC_RATE_LIMIT_RE = re.compile(r"\b429\b|rate.?limit|too many requests|capacity|quota", re.I)
+_RPC_TIMEOUT_RE = re.compile(r"timed? ?out", re.I)
+
+
+def rpc_error_message(exc: BaseException, lang: str) -> str:
+    """A /check failure for the user: known causes (history beyond the
+    node's, timeouts, rate limits, unreachable node) in plain words, anything
+    else as the node's own scrubbed message."""
+    raw = _rpc_error_text(exc)
+    if _RPC_HISTORY_RE.search(raw):
+        key = "rpc_err_history"
+    elif isinstance(exc, requests.Timeout) or _RPC_TIMEOUT_RE.search(raw):
+        key = "rpc_err_timeout"
+    elif _RPC_RATE_LIMIT_RE.search(raw):
+        key = "rpc_err_rate_limit"
+    elif isinstance(exc, requests.ConnectionError):
+        key = "rpc_err_unreachable"
+    else:
+        return t(lang, "rpc_error", err=_error_for_user(exc))
+    log.info("RPC error shown as %s: %s", key, _scrub_for_user(raw))
+    return t(lang, key)
+
+
 def _clean_env_value(raw: str) -> str:
     """Strip whitespace and accidental angle-bracket wrapping.
 
@@ -203,6 +238,20 @@ class ChainCtx:
     # Persisted negative cache: addresses whose TimeSet event collided with
     # ours but that aren't OKX Boost distributors (no `token()` getter).
     non_distributors_file: Path
+    # Price-chart page template ({token}), "" for none
+    chart_url: str = ""
+    # Host of the RPC endpoint (no path or key), to tell the user about its limits
+    rpc_host: str = ""
+
+    @property
+    def health_file(self) -> Path:
+        """Persisted last Boost event (see note_boost_event)."""
+        return self.state_file.with_name(f".health.{self.key}.json")
+
+    @property
+    def reminders_file(self) -> Path:
+        """Persisted claim-window reminders (see schedule_claim_reminders)."""
+        return self.state_file.with_name(f".reminders.{self.key}.json")
 
     @property
     def factory_addresses_lc(self) -> frozenset[str]:
@@ -324,11 +373,16 @@ def _parse_id_list(raw: str) -> set[int]:
         try:
             out.add(int(token))
         except ValueError:
-            log.warning("Ignoring invalid id in whitelist: %r", token)
+            log.warning("Ignoring invalid Telegram user id: %r", token)
     return out
 
 
 WHITELIST = _parse_id_list(os.getenv("TELEGRAM_WHITELIST", ""))
+# Users who may change settings (/interval, /minamount, /skip, /activate...).
+# Defaults to TELEGRAM_WHITELIST, so a whitelist-only setup keeps working as
+# before. With neither set, anyone can use the read-only commands and nobody
+# can change settings from Telegram.
+ADMINS = _parse_id_list(os.getenv("TELEGRAM_ADMINS", "")) or set(WHITELIST)
 
 # Two on-chain signatures of DistributorCreated are supported:
 #   V1 (legacy): DistributorCreated(address,address,address,address)
@@ -406,7 +460,7 @@ DISTRIBUTOR_CREATED_ABI_V2 = {
 
 TX_HASH_RE = re.compile(r"0x[0-9a-fA-F]{64}")
 CHAIN_KEY_RE = re.compile(r"^[a-z0-9_-]+$")
-DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*$", re.IGNORECASE)
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
 BOT_STARTED_AT = time.time()
 LAST_BLOCK_LOCK = threading.Lock()
 LAST_BLOCK_SEEN: dict[str, int] = {}
@@ -449,6 +503,12 @@ class _ScanState:
     # Consecutive failed polls and the latest error (user-safe)
     poll_failures: int = 0
     last_error: str = ""
+    # time.time() of the first failure in the current run of failures, and
+    # whether the admins were told about it (see HEALTH_FAILURE_ALERT)
+    failing_since: float = 0.0
+    failure_alerted: bool = False
+    # The last poll reached the chain head (no backlog left)
+    caught_up: bool = False
 
 
 _SCAN_STATE: dict[str, _ScanState] = {}
@@ -539,7 +599,7 @@ def set_min_token_amount(value: Decimal) -> Decimal:
 
 
 def parse_duration(raw: str) -> float | None:
-    """Parse '30', '30s', '3m', '1h' into seconds. None on failure."""
+    """Parse '30', '30s', '3m', '1h', '7d' into seconds. None on failure."""
     m = DURATION_RE.match(raw)
     if not m:
         return None
@@ -551,7 +611,19 @@ def parse_duration(raw: str) -> float | None:
         return n * 60
     if suffix == "h":
         return n * 3600
+    if suffix == "d":
+        return n * 86400
     return None
+
+
+def _duration_env(name: str, default: str) -> float:
+    """A duration setting like 30m, 6h or 7d, in seconds (0 = off)."""
+    raw = os.getenv(name, "").strip() or default
+    value = parse_duration(raw)
+    if value is None:
+        log.warning("%s=%r is not a duration like 30m, 6h or 7d; using %s", name, raw, default)
+        value = parse_duration(default) or 0.0
+    return value
 
 
 def format_duration(seconds: float) -> str:
@@ -1093,11 +1165,21 @@ def telegram_edit(
         log.error("Telegram edit request failed: %s", exc)
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain_text(text: str) -> str:
+    """A Telegram HTML message as plain text, for places that don't parse
+    HTML (callback toasts would show the tags)."""
+    return html.unescape(_HTML_TAG_RE.sub("", text))
+
+
 def telegram_answer_callback(callback_id: str, text: str = "") -> None:
     try:
         requests.post(
             f"{_telegram_base()}/answerCallbackQuery",
-            json={"callback_query_id": callback_id, "text": text},
+            # Toasts are plain text, at most 200 characters
+            json={"callback_query_id": callback_id, "text": _plain_text(text)[:200]},
             timeout=15,
         )
     except requests.RequestException as exc:
@@ -1164,37 +1246,82 @@ def format_chat_label(chat_id: Any) -> str:
     return f"<code>{chat_id}</code>"
 
 
-def telegram_set_my_commands() -> None:
-    """Register the / popup command list (bilingual descriptions)."""
-    commands = [
-        {"command": "menu", "description": "菜单 / Menu"},
-        {"command": "check", "description": "检查交易 / Check tx"},
-        {"command": "activate", "description": "激活推送 / Activate alerts here"},
-        {"command": "deactivate", "description": "停用推送 / Deactivate alerts here"},
-        {"command": "subs", "description": "查看订阅 / List subscribers"},
-        {"command": "preview", "description": "预览测试 / Preview alert"},
-        {"command": "interval", "description": "查询频率 / Poll interval"},
-        {"command": "minamount", "description": "最低代币数量 / Min token amount"},
-        {"command": "skip", "description": "跳到最新区块 / Skip to latest block"},
-        {"command": "status", "description": "状态 / Status"},
-        {"command": "lang", "description": "切换语言 / Switch language"},
-        {"command": "help", "description": "帮助 / Help"},
-        {"command": "id", "description": "我的 ID / My IDs"},
-    ]
+USER_COMMANDS = [
+    {"command": "menu", "description": "菜单 / Menu"},
+    {"command": "check", "description": "查询交易 / Check a tx"},
+    {"command": "status", "description": "运行状态 / Status"},
+    {"command": "lang", "description": "切换语言 / Switch language"},
+    {"command": "id", "description": "我的 ID / My IDs"},
+    {"command": "help", "description": "帮助 / Help"},
+]
+ADMIN_MENU_COMMANDS = [
+    {"command": "activate", "description": "开启推送 / Activate alerts here"},
+    {"command": "deactivate", "description": "停止推送 / Deactivate alerts here"},
+    {"command": "subs", "description": "推送目标 / Alert targets"},
+    {"command": "preview", "description": "预览推送 / Preview alerts"},
+    {"command": "interval", "description": "查询频率 / Poll interval"},
+    {"command": "minamount", "description": "最低代币数量 / Min token amount"},
+    {"command": "skip", "description": "跳到最新区块 / Skip to latest block"},
+]
+
+
+def _set_commands(commands: list[dict[str, str]], scope: dict[str, Any] | None = None) -> str:
+    """setMyCommands; returns "" on success, else Telegram's error."""
+    payload: dict[str, Any] = {"commands": commands}
+    if scope is not None:
+        payload["scope"] = scope
     try:
-        r = requests.post(
-            f"{_telegram_base()}/setMyCommands",
-            json={"commands": commands},
-            timeout=15,
-        )
-        if r.status_code != 200:
-            log.warning("setMyCommands failed: %s", r.text)
+        r = requests.post(f"{_telegram_base()}/setMyCommands", json=payload, timeout=15)
     except requests.RequestException as exc:
-        log.warning("setMyCommands request failed: %s", exc)
+        return str(exc)
+    return "" if r.status_code == 200 else r.text[:200]
 
 
-def alert_footer_keyboard() -> dict[str, Any] | None:
+def set_admin_commands(user_id: int) -> None:
+    """Show the settings commands in `user_id`'s private chat with the bot.
+    Telegram refuses this until the admin has opened that chat (/start)."""
+    err = _set_commands(
+        USER_COMMANDS + ADMIN_MENU_COMMANDS, {"type": "chat", "chat_id": user_id},
+    )
+    if err:
+        log.info(
+            "Admin %s: settings commands not added to their command menu yet "
+            "(%s); they appear once the admin sends /start to the bot.",
+            user_id, err,
+        )
+
+
+def telegram_set_my_commands() -> None:
+    """Register the / popup command list (bilingual descriptions): the
+    read-only commands for everyone, plus the settings ones for admins."""
+    err = _set_commands(USER_COMMANDS)
+    if err:
+        log.warning("setMyCommands failed: %s", err)
+    for admin in sorted(ADMINS):
+        set_admin_commands(admin)
+
+
+ALERT_TOKEN_BTN = "🔍 代币 Token"
+ALERT_CHART_BTN = "📈 K线 Chart"
+
+
+def alert_keyboard(
+    ctx: ChainCtx | None = None, token: str | None = None,
+) -> dict[str, Any] | None:
+    """Buttons under an alert: the token's explorer and chart pages (when
+    the alert names a token), then the two footer cards."""
     rows: list[list[dict[str, str]]] = []
+    if ctx is not None and token:
+        links = []
+        if ctx.explorer_token:
+            links.append({"text": ALERT_TOKEN_BTN, "url": f"{ctx.explorer_token}{token}"})
+        if ctx.chart_url:
+            links.append({
+                "text": ALERT_CHART_BTN,
+                "url": ctx.chart_url.replace("{token}", token.lower()),
+            })
+        if links:
+            rows.append(links)
     if FOOTER_BTN1_TEXT and FOOTER_BTN1_URL:
         rows.append([{"text": FOOTER_BTN1_TEXT, "url": FOOTER_BTN1_URL}])
     if FOOTER_BTN2_TEXT and FOOTER_BTN2_URL:
@@ -1202,7 +1329,9 @@ def alert_footer_keyboard() -> dict[str, Any] | None:
     return {"inline_keyboard": rows} if rows else None
 
 
-def broadcast_alert(text: str) -> None:
+def broadcast_alert(text: str, reply_markup: dict[str, Any] | None = None) -> None:
+    """Send an alert to TELEGRAM_CHAT_ID and every subscriber, with
+    `reply_markup` (alert_keyboard() when None)."""
     targets: list[Any] = []
     seen: set[str] = set()
 
@@ -1223,7 +1352,7 @@ def broadcast_alert(text: str) -> None:
             "Broadcast suppressed: no TELEGRAM_CHAT_ID and no subscribers."
         )
         return
-    keyboard = alert_footer_keyboard()
+    keyboard = reply_markup if reply_markup is not None else alert_keyboard()
     for chat_id in targets:
         telegram_send(chat_id, text, reply_markup=keyboard)
 
@@ -1233,22 +1362,28 @@ def broadcast_alert(text: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main_menu_keyboard(lang: str) -> dict[str, Any]:
+def main_menu_keyboard(lang: str, admin: bool = False) -> dict[str, Any]:
+    """The /menu buttons; the poll-interval one only for admins."""
+    status = {"text": t(lang, "btn_status"), "callback_data": "status"}
+    help_btn = {"text": t(lang, "btn_help"), "callback_data": "help"}
+    check = {"text": t(lang, "btn_check"), "callback_data": "check_hint"}
+    lang_btn = {"text": t(lang, "btn_lang"), "callback_data": "lang_menu"}
+    close = {"text": t(lang, "btn_close"), "callback_data": "close"}
+    if admin:
+        interval = {"text": t(lang, "btn_interval"), "callback_data": "interval_menu"}
+        rows = [[status, help_btn], [check, interval], [lang_btn, close]]
+    else:
+        rows = [[status, help_btn], [check, lang_btn], [close]]
+    return {"inline_keyboard": rows}
+
+
+def skip_confirm_keyboard(lang: str, target: str) -> dict[str, Any]:
+    """Confirm / cancel buttons for /skip (`target`: a chain key or "*")."""
     return {
-        "inline_keyboard": [
-            [
-                {"text": t(lang, "btn_status"), "callback_data": "status"},
-                {"text": t(lang, "btn_help"), "callback_data": "help"},
-            ],
-            [
-                {"text": t(lang, "btn_check"), "callback_data": "check_hint"},
-                {"text": t(lang, "btn_interval"), "callback_data": "interval_menu"},
-            ],
-            [
-                {"text": t(lang, "btn_lang"), "callback_data": "lang_menu"},
-                {"text": t(lang, "btn_close"), "callback_data": "close"},
-            ],
-        ]
+        "inline_keyboard": [[
+            {"text": t(lang, "btn_skip_confirm"), "callback_data": f"skip_ok:{target}"},
+            {"text": t(lang, "btn_cancel"), "callback_data": "skip_no"},
+        ]]
     }
 
 
@@ -1506,6 +1641,14 @@ def decode_distributor_created(ctx: ChainCtx, raw: LogReceipt) -> EventData:
     return event_cls().process_log(raw)
 
 
+def _block_timestamp(ctx: ChainCtx, block_number: int) -> int | None:
+    try:
+        return int(ctx.w3.eth.get_block(block_number)["timestamp"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[%s] Could not fetch block timestamp: %s", ctx.key, exc)
+        return None
+
+
 def handle_event(ctx: ChainCtx, event: EventData) -> None:
     args = event["args"]
     tx_hash = _to_hex(event["transactionHash"])
@@ -1531,6 +1674,8 @@ def handle_event(ctx: ChainCtx, event: EventData) -> None:
         "tx": tx_hash,
         "amount_raw": amount_raw,
     })
+    block_ts = _block_timestamp(ctx, event["blockNumber"])
+    note_boost_event(ctx, "created", event["blockNumber"], tx_hash, block_ts)
 
     if amount_raw is None:
         amount_human = Decimal(0)
@@ -1545,13 +1690,7 @@ def handle_event(ctx: ChainCtx, event: EventData) -> None:
         )
         return
 
-    try:
-        block_ts = int(ctx.w3.eth.get_block(event["blockNumber"])["timestamp"])
-        block_time = format_block_time(block_ts)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("[%s] Could not fetch block timestamp: %s", ctx.key, exc)
-        block_time = "?"
-
+    block_time = format_block_time(block_ts) if block_ts is not None else "?"
     msg = format_bilingual_broadcast_alert(
         ctx,
         token=token,
@@ -1564,7 +1703,7 @@ def handle_event(ctx: ChainCtx, event: EventData) -> None:
         "[%s] DistributorCreated token=%s distributor=%s amount=%s tx=%s",
         ctx.key, token, distributor, amount_human, tx_hash,
     )
-    broadcast_alert(msg)
+    broadcast_alert(msg, alert_keyboard(ctx, token))
 
 
 # ---------------------------------------------------------------------------
@@ -1765,6 +1904,36 @@ def _format_amount_str(meta: dict[str, Any], amount_raw: int | None) -> str:
     return f"{format_amount(amount_raw, decimals)} {symbol}"
 
 
+def humanize_span(seconds: float, lang: str) -> str:
+    """'2 天 3 小时' / '2d 3h': the two largest units of a duration, to the
+    nearest minute (a window opening in 3 days less a second is '3d')."""
+    s = max(0.0, float(seconds))
+    s = int(round(s / 60.0)) * 60 if s >= 60 else int(s)
+    days, rem = divmod(s, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        parts = [("span_day", days), ("span_hour", hours)]
+    elif hours:
+        parts = [("span_hour", hours), ("span_minute", minutes)]
+    elif minutes:
+        parts = [("span_minute", minutes)]
+    else:
+        return t(lang, "span_under_minute")
+    return " ".join(t(lang, key, n=n) for key, n in parts if n)
+
+
+def claim_window_notes(start: int, end: int, now: float, lang: str) -> tuple[str, str]:
+    """Notes after a claim window's start and end times, relative to `now`:
+    ' (in 2h)' + ' (lasts 7d)', ' (started)' + ' (6d left)', '' + ' (ended)'."""
+    if now < start:
+        return (t(lang, "rel_in", span=humanize_span(start - now, lang)),
+                t(lang, "rel_lasts", span=humanize_span(end - start, lang)))
+    if now < end:
+        return t(lang, "rel_started"), t(lang, "rel_left", span=humanize_span(end - now, lang))
+    return "", t(lang, "rel_ended")
+
+
 def format_timeset_alert(
     ctx: ChainCtx,
     *,
@@ -1777,10 +1946,14 @@ def format_timeset_alert(
     end_time: int,
     tx_hash: str,
     amount_raw: int | None = None,
+    now: float | None = None,
 ) -> str:
     name = html.escape(str(meta.get("name", "?")))
     symbol = html.escape(str(meta.get("symbol", "?")))
     token_label = token or t(lang, "timeset_unknown_token")
+    start_rel, end_rel = claim_window_notes(
+        start_time, end_time, time.time() if now is None else now, lang,
+    )
     return t(
         lang, template_key,
         chain_name=html.escape(ctx.display_name),
@@ -1791,6 +1964,8 @@ def format_timeset_alert(
         distributor=distributor,
         start_time=format_block_time(start_time),
         end_time=format_block_time(end_time),
+        start_rel=start_rel,
+        end_rel=end_rel,
         tx_url=f"{ctx.explorer_tx}{tx_hash}",
     )
 
@@ -1806,6 +1981,7 @@ def format_bilingual_timeset_alert(
     end_time: int,
     tx_hash: str,
     amount_raw: int | None = None,
+    now: float | None = None,
 ) -> str:
     parts = [
         format_timeset_alert(
@@ -1819,6 +1995,7 @@ def format_bilingual_timeset_alert(
             end_time=end_time,
             tx_hash=tx_hash,
             amount_raw=amount_raw,
+            now=now,
         )
         for lang in LANGS
     ]
@@ -1845,6 +2022,10 @@ def handle_timeset(ctx: ChainCtx, raw_log: LogReceipt) -> None:
     tx_hash = _to_hex(raw_log["transactionHash"])
     token = info["token"]
     meta = get_token_meta(ctx, token)
+    note_boost_event(
+        ctx, "timeset", raw_log["blockNumber"], tx_hash,
+        _block_timestamp(ctx, raw_log["blockNumber"]),
+    )
 
     # Apply the same broadcast threshold as DistributorCreated/Withdrawn so
     # small claim windows don't spam the channel. TimeSet logs carry no amount,
@@ -1867,6 +2048,8 @@ def handle_timeset(ctx: ChainCtx, raw_log: LogReceipt) -> None:
                     "[%s] Filtered TimeSet: amount=%s %s < threshold=%s tx=%s",
                     ctx.key, amount_human, meta["symbol"], min_amount, tx_hash,
                 )
+                # An earlier window of this round, alerted before, is gone.
+                drop_claim_reminders(ctx, distributor)
                 return
         else:
             # Amount genuinely unknown: don't treat it as 0 and silently drop a
@@ -1891,7 +2074,11 @@ def handle_timeset(ctx: ChainCtx, raw_log: LogReceipt) -> None:
         "[%s] TimeSet token=%s distributor=%s start=%d end=%d tx=%s",
         ctx.key, token, distributor, start_time, end_time, tx_hash,
     )
-    broadcast_alert(msg)
+    schedule_claim_reminders(
+        ctx, distributor=distributor, token=token, amount_raw=amount_raw,
+        start=start_time, end=end_time, tx_hash=tx_hash,
+    )
+    broadcast_alert(msg, alert_keyboard(ctx, token))
 
 
 # ---------------------------------------------------------------------------
@@ -1998,6 +2185,9 @@ def handle_withdrawn(ctx: ChainCtx, raw_log: LogReceipt) -> None:
     tx_hash = _to_hex(raw_log["transactionHash"])
     token = info["token"]
     meta = get_token_meta(ctx, token)
+    block_ts = _block_timestamp(ctx, raw_log["blockNumber"])
+    note_boost_event(ctx, "withdrawn", raw_log["blockNumber"], tx_hash, block_ts)
+    update_reminders_after_withdrawal(ctx, distributor, token)
 
     amount_human = Decimal(amount_raw) / (Decimal(10) ** int(meta["decimals"]))
     min_amount = get_min_token_amount()
@@ -2008,13 +2198,7 @@ def handle_withdrawn(ctx: ChainCtx, raw_log: LogReceipt) -> None:
         )
         return
 
-    try:
-        block_ts = int(ctx.w3.eth.get_block(raw_log["blockNumber"])["timestamp"])
-        block_time = format_block_time(block_ts)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("[%s] Could not fetch block timestamp: %s", ctx.key, exc)
-        block_time = "?"
-
+    block_time = format_block_time(block_ts) if block_ts is not None else "?"
     msg = format_bilingual_withdrawn_alert(
         ctx,
         token=token,
@@ -2029,7 +2213,388 @@ def handle_withdrawn(ctx: ChainCtx, raw_log: LogReceipt) -> None:
         "[%s] Withdrawn token=%s distributor=%s to=%s amount=%s tx=%s",
         ctx.key, token, distributor, to_addr, amount_human, tx_hash,
     )
-    broadcast_alert(msg)
+    broadcast_alert(msg, alert_keyboard(ctx, token))
+
+
+# ---------------------------------------------------------------------------
+# Claim reminders: one more alert when a claim window opens and one shortly
+# before it closes, for every round whose "claim time set" alert went out.
+# Persisted per chain, so a restart neither loses nor repeats them.
+# ---------------------------------------------------------------------------
+
+REMINDER_KINDS = ("start", "end")
+
+
+def _parse_reminder_kinds(raw: str) -> frozenset[str]:
+    kinds = {x.strip().lower() for x in raw.split(",") if x.strip()}
+    unknown = kinds.difference(REMINDER_KINDS)
+    if unknown:
+        log.warning("CLAIM_REMINDERS: ignoring %s (use start, end or both)", sorted(unknown))
+    return frozenset(kinds.intersection(REMINDER_KINDS))
+
+
+# Which reminders to send: "start" (claiming is open) and/or "end" (closes
+# soon). Empty sends none.
+CLAIM_REMINDERS = _parse_reminder_kinds(os.getenv("CLAIM_REMINDERS", "start,end"))
+# How long before a claim window closes the "ends soon" reminder goes out
+CLAIM_END_REMINDER = _duration_env("CLAIM_END_REMINDER", "1h")
+# A reminder more than this late (the bot was down at the time) is dropped
+REMINDER_GRACE = 1800.0
+# How often due reminders and quiet chains are checked
+HOUSEKEEPING_EVERY = 30.0
+
+_reminders: dict[str, dict[str, dict[str, Any]]] = {}
+_reminders_lock = threading.Lock()
+
+
+def _load_reminders_for(ctx: ChainCtx) -> None:
+    bucket: dict[str, dict[str, Any]] = {}
+    path = ctx.reminders_file
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("Could not load reminders file %s: %s", path, exc)
+            data = {}
+        if isinstance(data, dict):
+            for dist, entry in data.items():
+                try:
+                    bucket[str(dist).lower()] = {
+                        "token": str(entry["token"]),
+                        "amount_raw": (
+                            None if entry.get("amount_raw") is None
+                            else int(entry["amount_raw"])
+                        ),
+                        "start": int(entry["start"]),
+                        "end": int(entry["end"]),
+                        "tx": str(entry.get("tx") or ""),
+                        "start_sent": bool(entry.get("start_sent")),
+                        "end_sent": bool(entry.get("end_sent")),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    continue
+    with _reminders_lock:
+        _reminders[ctx.key] = bucket
+
+
+def _save_reminders_for(ctx: ChainCtx) -> None:
+    with _reminders_lock:
+        data = json.dumps(_reminders.get(ctx.key) or {})
+    try:
+        ctx.reminders_file.write_text(data)
+    except OSError as exc:
+        log.warning("Could not persist reminders for %s: %s", ctx.key, exc)
+
+
+def schedule_claim_reminders(
+    ctx: ChainCtx,
+    *,
+    distributor: str,
+    token: str,
+    amount_raw: int | None,
+    start: int,
+    end: int,
+    tx_hash: str,
+    now: float | None = None,
+) -> None:
+    """Remember a claim window whose alert just went out, for its reminders.
+    A moment already past is left out: the claim-time alert itself says the
+    window started or is about to close. A later TimeSet of the same
+    distributor replaces its window."""
+    now = time.time() if now is None else now
+    end_due = end - CLAIM_END_REMINDER
+    start_sent = "start" not in CLAIM_REMINDERS or start <= now
+    end_sent = (
+        "end" not in CLAIM_REMINDERS
+        or CLAIM_END_REMINDER <= 0
+        or end <= start
+        or end_due <= now
+        # A window shorter than CLAIM_END_REMINDER: the "open" reminder
+        # already says how long is left.
+        or (end_due <= start and not start_sent)
+    )
+    key = distributor.lower()
+    with _reminders_lock:
+        bucket = _reminders.setdefault(ctx.key, {})
+        if start_sent and end_sent:
+            if bucket.pop(key, None) is None:
+                return
+        else:
+            bucket[key] = {
+                "token": token,
+                "amount_raw": amount_raw,
+                "start": int(start),
+                "end": int(end),
+                "tx": tx_hash,
+                "start_sent": start_sent,
+                "end_sent": end_sent,
+            }
+    _save_reminders_for(ctx)
+
+
+def drop_claim_reminders(ctx: ChainCtx, distributor: str) -> None:
+    """Forget the reminders of `distributor`, if it has any."""
+    with _reminders_lock:
+        if (_reminders.get(ctx.key) or {}).pop(distributor.lower(), None) is None:
+            return
+    log.info("[%s] Claim reminders of %s dropped: its window changed", ctx.key, distributor)
+    _save_reminders_for(ctx)
+
+
+def update_reminders_after_withdrawal(ctx: ChainCtx, distributor: str, token: str) -> None:
+    """Funds left `distributor`: its reminders show what is left, or are
+    dropped when nothing is. Kept as they are when the balance is unknown."""
+    key = distributor.lower()
+    with _reminders_lock:
+        if key not in (_reminders.get(ctx.key) or {}):
+            return
+    balance = get_token_balance(ctx, token, distributor)
+    if balance is None:
+        return
+    with _reminders_lock:
+        bucket = _reminders.get(ctx.key) or {}
+        entry = bucket.get(key)
+        if entry is None:
+            return
+        if balance == 0:
+            del bucket[key]
+        else:
+            entry["amount_raw"] = balance
+    log.info(
+        "[%s] Funds withdrawn from %s: %s", ctx.key, distributor,
+        "reminders dropped (empty)" if balance == 0 else f"reminders now show {balance}",
+    )
+    _save_reminders_for(ctx)
+
+
+def _take_due_reminders(ctx: ChainCtx, now: float) -> list[tuple[str, dict[str, Any]]]:
+    """The reminders of `ctx` due at `now`, as (kind, entry + "distributor"),
+    marked sent. One more than REMINDER_GRACE late, or switched off since it
+    was scheduled, is dropped unsent."""
+    due: list[tuple[str, dict[str, Any]]] = []
+    changed = False
+    with _reminders_lock:
+        bucket = _reminders.get(ctx.key) or {}
+        for dist, entry in list(bucket.items()):
+            for kind, at in (
+                ("start", entry["start"]),
+                ("end", entry["end"] - CLAIM_END_REMINDER),
+            ):
+                if entry[f"{kind}_sent"] or now < at:
+                    continue
+                entry[f"{kind}_sent"] = True
+                changed = True
+                enabled = kind in CLAIM_REMINDERS and (kind == "start" or CLAIM_END_REMINDER > 0)
+                if enabled and now - at <= REMINDER_GRACE and now < entry["end"]:
+                    due.append((kind, {**entry, "distributor": dist}))
+                elif enabled:
+                    log.info(
+                        "[%s] Dropped the %s reminder of %s: %d s late",
+                        ctx.key, kind, dist, int(now - at),
+                    )
+            if (entry["start_sent"] and entry["end_sent"]) or now >= entry["end"]:
+                del bucket[dist]
+                changed = True
+    if changed:
+        _save_reminders_for(ctx)
+    return due
+
+
+def format_claim_reminder(
+    ctx: ChainCtx,
+    *,
+    lang: str,
+    kind: str,
+    token: str,
+    meta: dict[str, Any],
+    amount_raw: int | None,
+    distributor: str,
+    start: int,
+    end: int,
+    now: float,
+) -> str:
+    _start_rel, end_rel = claim_window_notes(start, end, now, lang)
+    return t(
+        lang, "reminder_start" if kind == "start" else "reminder_end",
+        chain_name=html.escape(ctx.display_name),
+        token_name=html.escape(str(meta.get("name", "?"))),
+        token_symbol=html.escape(str(meta.get("symbol", "?"))),
+        token_contract=token,
+        amount=_format_amount_str(meta, amount_raw),
+        distributor=distributor,
+        end_time=format_block_time(end),
+        end_rel=end_rel,
+    )
+
+
+def format_bilingual_claim_reminder(ctx: ChainCtx, **kwargs: Any) -> str:
+    return BILINGUAL_SEPARATOR.join(
+        format_claim_reminder(ctx, lang=lang, **kwargs) for lang in LANGS
+    )
+
+
+def send_claim_reminder(
+    ctx: ChainCtx, kind: str, entry: dict[str, Any], now: float,
+) -> None:
+    token = entry["token"]
+    meta = get_token_meta(ctx, token)
+    amount_raw = entry.get("amount_raw")
+    min_amount = get_min_token_amount()
+    if amount_raw is not None and min_amount > 0:
+        amount_human = Decimal(amount_raw) / (Decimal(10) ** int(meta["decimals"]))
+        if amount_human < min_amount:
+            log.info(
+                "[%s] Filtered %s reminder: amount=%s %s < threshold=%s",
+                ctx.key, kind, amount_human, meta["symbol"], min_amount,
+            )
+            return
+    distributor = Web3.to_checksum_address(entry["distributor"])
+    msg = format_bilingual_claim_reminder(
+        ctx, kind=kind, token=token, meta=meta, amount_raw=amount_raw,
+        distributor=distributor, start=entry["start"], end=entry["end"], now=now,
+    )
+    log.info(
+        "[%s] Claim %s reminder token=%s distributor=%s", ctx.key, kind, token, distributor,
+    )
+    broadcast_alert(msg, alert_keyboard(ctx, token))
+
+
+def run_claim_reminders(chains: dict[str, ChainCtx], now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    for ctx in chains.values():
+        for kind, entry in _take_due_reminders(ctx, now):
+            try:
+                send_claim_reminder(ctx, kind, entry, now)
+            except Exception as exc:  # noqa: BLE001
+                log.exception(
+                    "[%s] Could not send the %s reminder of %s: %s",
+                    ctx.key, kind, entry["distributor"], exc,
+                )
+
+
+# ---------------------------------------------------------------------------
+# Health alerts: direct messages to the admins when a chain's polls keep
+# failing (and once they recover), and when a caught-up chain has seen no
+# Boost event for a long time — the factory may have been replaced. The last
+# event is persisted so a restart doesn't reset that clock.
+# ---------------------------------------------------------------------------
+
+# Polls failing for this long are reported (0 = never)
+HEALTH_FAILURE_ALERT = _duration_env("HEALTH_FAILURE_ALERT", "15m")
+# No Boost event for this long is reported (0 = never)
+HEALTH_IDLE_ALERT = _duration_env("HEALTH_IDLE_ALERT", "7d")
+
+_health: dict[str, dict[str, Any]] = {}
+_health_lock = threading.Lock()
+
+
+def _load_health_for(ctx: ChainCtx) -> None:
+    rec: dict[str, Any] = {}
+    path = ctx.health_file
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("Could not load health file %s: %s", path, exc)
+            data = {}
+        if isinstance(data, dict):
+            rec = data
+    fresh = not isinstance(rec.get("last_event_at"), (int, float))
+    if fresh:
+        # First run: count the quiet time from now, not from the epoch.
+        rec["last_event_at"] = time.time()
+    with _health_lock:
+        _health[ctx.key] = rec
+    if fresh:
+        _save_health_for(ctx)
+
+
+def _save_health_for(ctx: ChainCtx) -> None:
+    with _health_lock:
+        data = json.dumps(_health.get(ctx.key) or {})
+    try:
+        ctx.health_file.write_text(data)
+    except OSError as exc:
+        log.warning("Could not persist health for %s: %s", ctx.key, exc)
+
+
+def get_health(ctx: ChainCtx) -> dict[str, Any]:
+    with _health_lock:
+        return dict(_health.get(ctx.key) or {})
+
+
+def note_boost_event(
+    ctx: ChainCtx, kind: str, block: int, tx_hash: str, block_ts: int | None,
+) -> None:
+    """Remember the newest Boost event of `ctx`, alerted or filtered out."""
+    with _health_lock:
+        rec = _health.setdefault(ctx.key, {})
+        if rec.get("block") is not None and int(rec["block"]) > int(block):
+            return
+        rec.update({
+            "last_event_at": float(block_ts) if block_ts is not None else time.time(),
+            "kind": kind,
+            "block": int(block),
+            "tx": tx_hash,
+        })
+    _save_health_for(ctx)
+
+
+def notify_admins(key: str, **kwargs: Any) -> None:
+    """Direct-message every admin in their own language. A callable kwarg
+    is called with that language."""
+    def render(lang: str) -> str:
+        return t(lang, key, **{k: v(lang) if callable(v) else v for k, v in kwargs.items()})
+
+    summary = _plain_text(render("en")).replace("\n", " ")
+    if not ADMINS:
+        log.warning("No TELEGRAM_ADMINS to send this to: %s", summary)
+        return
+    log.info("Telling %d admin(s): %s", len(ADMINS), summary)
+    for admin in sorted(ADMINS):
+        telegram_send(admin, render(get_user_lang(admin)))
+
+
+def check_idle_chains(chains: dict[str, ChainCtx], now: float | None = None) -> None:
+    """Tell the admins about a chain that has been quiet for
+    HEALTH_IDLE_ALERT, once per HEALTH_IDLE_ALERT of quiet."""
+    if HEALTH_IDLE_ALERT <= 0:
+        return
+    now = time.time() if now is None else now
+    for ctx in chains.values():
+        state = _scan_state(ctx.key)
+        with _scan_state_lock:
+            # A backlog may still hold events; failures are reported apart.
+            healthy = state.caught_up and not state.poll_failures
+        if not healthy:
+            continue
+        with _health_lock:
+            rec = _health.setdefault(ctx.key, {})
+            last = float(rec.get("last_event_at") or now)
+            alerted = float(rec.get("idle_alerted_at") or 0)
+            if now - last < HEALTH_IDLE_ALERT:
+                continue
+            if alerted > last and now - alerted < HEALTH_IDLE_ALERT:
+                continue
+            rec["idle_alerted_at"] = now
+        _save_health_for(ctx)
+        notify_admins(
+            "health_idle",
+            chain=html.escape(ctx.display_name),
+            span=lambda lang, idle=now - last: humanize_span(idle, lang),
+            env=f"{ctx.key.upper()}_FACTORY_ADDRESS",
+        )
+
+
+def housekeeping_loop(chains: dict[str, ChainCtx]) -> None:
+    """Send due claim reminders and report quiet chains, forever."""
+    while True:
+        try:
+            run_claim_reminders(chains)
+            check_idle_chains(chains)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("Housekeeping error: %s", exc)
+        time.sleep(HOUSEKEEPING_EVERY)
 
 
 # ---------------------------------------------------------------------------
@@ -2059,7 +2624,7 @@ def check_transaction(ctx: ChainCtx, tx_hash: str, lang: str) -> str:
             tx=tx_hash, chain=chain_id, head=head_block,
         )
     except Exception as exc:  # noqa: BLE001
-        return t(lang, "rpc_error", err=_error_for_user(exc))
+        return rpc_error_message(exc, lang)
 
     if receipt is None:
         return t(lang, "check_pending", tx=tx_hash)
@@ -2099,7 +2664,6 @@ def check_transaction(ctx: ChainCtx, tx_hash: str, lang: str) -> str:
         return t(
             lang, "check_no_event",
             chain_name=html.escape(ctx.display_name),
-            factory=ctx.factory_display,
             tx=tx_hash,
             url=f"{ctx.explorer_tx}{tx_hash}",
         )
@@ -2255,6 +2819,8 @@ def build_status_text(
         f"<b>{t(lang, 'status_min_amount')}:</b> {threshold}\n"
         f"<b>{t(lang, 'status_whitelist')}:</b> "
         f"{len(WHITELIST) if WHITELIST else t(lang, 'status_open')}\n"
+        f"<b>{t(lang, 'status_admins')}:</b> "
+        f"{len(ADMINS) if ADMINS else t(lang, 'status_none')}\n"
         f"<b>{t(lang, 'status_lang')}:</b> {user_lang_label}"
     )
     return t(lang, "status_title") + "\n\n" + "\n\n".join(sections) + "\n\n" + footer
@@ -2291,9 +2857,21 @@ def build_preview_messages(ctx: ChainCtx, lang: str) -> list[str]:
         tx_hash=SAMPLE_TX,
         amount_raw=SAMPLE_AMOUNT_RAW,
     )
+    reminder_msg = format_bilingual_claim_reminder(
+        ctx,
+        kind="start",
+        token=SAMPLE_TOKEN,
+        meta=SAMPLE_META,
+        amount_raw=SAMPLE_AMOUNT_RAW,
+        distributor=SAMPLE_TIMESET_DIST,
+        start=now,
+        end=now + 14 * 86400,
+        now=now,
+    )
     return [
         f"{label}\n{distributor_msg}",
         f"{label}\n{timeset_msg}",
+        f"{label}\n{reminder_msg}",
     ]
 
 
@@ -2346,13 +2924,157 @@ def build_minamount_text(lang: str) -> str:
     return t(lang, "minamount_current", current=current_label)
 
 
+def build_help_text(chains: dict[str, ChainCtx], lang: str, admin: bool) -> str:
+    text = t(lang, "help", chains=_chain_keys_label(chains))
+    if admin:
+        text += "\n\n" + t(lang, "help_admin")
+    return text
+
+
+def latest_known_tx(chains: dict[str, ChainCtx]) -> tuple[str, str] | None:
+    """(chain key, tx hash) of the newest Boost transaction the bot knows
+    of, for the /check example: the last event seen, else the newest stored
+    distributor. None when it knows of none."""
+    for ctx in chains.values():
+        best_block, best_tx = -1, None
+        rec = get_health(ctx)
+        if rec.get("tx") and rec.get("block") is not None:
+            best_block, best_tx = int(rec["block"]), str(rec["tx"])
+        with _distributors_lock:
+            for info in (_distributors.get(ctx.key) or {}).values():
+                block, tx = info.get("block"), info.get("tx")
+                if tx and block and int(block) > best_block:
+                    best_block, best_tx = int(block), str(tx)
+        if best_tx and TX_HASH_RE.fullmatch(best_tx):
+            return ctx.key, best_tx
+    return None
+
+
+def history_note(chains: dict[str, ChainCtx], lang: str) -> str:
+    """The free publicnode RPC only keeps about 6 weeks: say so where users
+    learn to /check."""
+    if any(c.rpc_host.endswith("publicnode.com") for c in chains.values()):
+        return "\n" + t(lang, "check_history_note")
+    return ""
+
+
+# tx hash -> (the RPC still serves it, time.monotonic() of the check)
+_example_checks: dict[str, tuple[bool, float]] = {}
+EXAMPLE_RECHECK = 3600.0
+
+
+def _example_tx_ok(ctx: ChainCtx, tx_hash: str) -> bool:
+    """Whether the RPC still has `tx_hash`, so /check on it works: the newest
+    tx the bot knows may be older than the node's history (publicnode: about
+    6 weeks). Rechecked hourly."""
+    cached = _example_checks.get(tx_hash)
+    if cached is not None and time.monotonic() - cached[1] < EXAMPLE_RECHECK:
+        return cached[0]
+    try:
+        ok = ctx.w3.eth.get_transaction_receipt(tx_hash) is not None
+    except Exception as exc:  # noqa: BLE001
+        log.info(
+            "[%s] /check example %s left out: %s",
+            ctx.key, tx_hash, _scrub_for_user(_rpc_error_text(exc)),
+        )
+        ok = False
+    _example_checks[tx_hash] = (ok, time.monotonic())
+    return ok
+
+
+def build_check_hint(chains: dict[str, ChainCtx], lang: str) -> str:
+    found = latest_known_tx(chains)
+    if found and not _example_tx_ok(chains[found[0]], found[1]):
+        found = None
+    example = (
+        "\n" + t(lang, "check_example", cmd=f"/check {found[0]} {found[1]}")
+        if found else ""
+    )
+    return t(
+        lang, "menu_check_hint",
+        chains=_chain_keys_label(chains),
+        example=example,
+        note=history_note(chains, lang),
+    )
+
+
+def build_skip_confirm_text(targets: list[ChainCtx], lang: str) -> tuple[str, bool]:
+    """The /skip confirmation, and whether there is anything to skip."""
+    lines = [t(lang, "skip_confirm_title")]
+    anything = False
+    for c in targets:
+        with LAST_BLOCK_LOCK:
+            seen = LAST_BLOCK_SEEN.get(c.key)
+        try:
+            head: int | None = int(c.w3.eth.block_number)
+        except Exception:  # noqa: BLE001
+            head = None
+        name = html.escape(c.display_name)
+        if seen is None or head is None:
+            lines.append(t(lang, "skip_confirm_line_unknown", chain=name))
+            anything = True  # can't tell: leave it to the admin
+            continue
+        pending = max(0, head - CONFIRMATIONS - seen)
+        anything = anything or pending > 0
+        lines.append(t(
+            lang, "skip_confirm_line", chain=name, seen=seen, head=head, n=f"{pending:,}",
+        ))
+    lines.append("")
+    lines.append(t(lang, "skip_confirm_warning"))
+    return "\n".join(lines), anything
+
+
+def perform_skip(targets: list[ChainCtx], lang: str) -> str:
+    """Ask the monitors of `targets` to jump to the head; returns the reply."""
+    lines = [t(lang, "skip_title")]
+    for c in targets:
+        request_skip_to_head(c.key)
+        try:
+            head = str(c.w3.eth.block_number)
+        except Exception:  # noqa: BLE001
+            head = "?"
+        lines.append(t(lang, "skip_line", chain=html.escape(c.display_name), head=head))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Telegram dispatch
 # ---------------------------------------------------------------------------
 
 
+# Commands and buttons that change the bot's settings
+ADMIN_ONLY_COMMANDS = frozenset({
+    "/activate", "/deactivate", "/subs", "/preview", "/interval",
+    "/minamount", "/min", "/skip", "/synclatest",
+})
+ADMIN_ONLY_CALLBACKS = ("interval_menu", "set_interval:", "skip_ok:", "skip_no")
+# Pasted hex that isn't a whole tx hash: an address, or a cut-off hash
+_ADDRESS_ONLY_RE = re.compile(r"0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+_HEX_FRAGMENT_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
+
+
 def is_whitelisted(user_id: int) -> bool:
-    return not WHITELIST or user_id in WHITELIST
+    return not WHITELIST or user_id in WHITELIST or user_id in ADMINS
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMINS
+
+
+def _is_private(chat: dict[str, Any]) -> bool:
+    if chat.get("type"):
+        return chat["type"] == "private"
+    try:
+        return int(chat.get("id", 0)) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def admin_only_text(lang: str) -> str:
+    text = t(lang, "admin_only")
+    if not ADMINS:
+        text += t(lang, "admin_only_setup")
+    return text
 
 
 def _chain_keys_label(chains: dict[str, ChainCtx]) -> str:
@@ -2391,19 +3113,38 @@ def handle_command(
             "Ignored message from non-whitelisted user %s (%s): %r",
             user_id, user.get("username"), text[:64],
         )
+        if _is_private(chat):
+            # Say why nothing works and what to send the admin; groups
+            # stay quiet.
+            telegram_send(
+                chat_id, t(get_user_lang(user_id), "no_access", user_id=user_id),
+                reply_to=msg_id,
+            )
         return
 
     lang = get_user_lang(user_id)
+    admin = is_admin(user_id)
     head, _, rest = text.partition(" ")
     cmd = head.split("@", 1)[0].lower()
     arg = rest.strip()
 
-    if cmd in ("/start", "/help"):
+    if cmd in ADMIN_ONLY_COMMANDS and not admin:
+        telegram_send(chat_id, admin_only_text(lang), reply_to=msg_id)
+        return
+
+    if cmd == "/start":
+        if admin and _is_private(chat):
+            # Telegram only takes an admin's command menu once they opened
+            # the chat, which they just did.
+            set_admin_commands(user_id)
         telegram_send(
-            chat_id,
-            t(lang, "help", chains=_chain_keys_label(chains)),
-            reply_to=msg_id,
+            chat_id, t(lang, "start"),
+            reply_to=msg_id, reply_markup=main_menu_keyboard(lang, admin),
         )
+        return
+
+    if cmd == "/help":
+        telegram_send(chat_id, build_help_text(chains, lang, admin), reply_to=msg_id)
         return
 
     if cmd == "/menu":
@@ -2411,7 +3152,7 @@ def handle_command(
             chat_id,
             t(lang, "menu_title", chains=_chain_keys_label(chains)),
             reply_to=msg_id,
-            reply_markup=main_menu_keyboard(lang),
+            reply_markup=main_menu_keyboard(lang, admin),
         )
         return
 
@@ -2499,7 +3240,7 @@ def handle_command(
             return
         if ctx is None:
             ctx = chains[default_chain]
-        keyboard = alert_footer_keyboard()
+        keyboard = alert_keyboard(ctx, SAMPLE_TOKEN)
         for m in build_preview_messages(ctx, lang):
             telegram_send(chat_id, m, reply_markup=keyboard)
         return
@@ -2508,7 +3249,8 @@ def handle_command(
         if not arg:
             telegram_send(
                 chat_id,
-                t(lang, "check_usage", chains=_chain_keys_label(chains)),
+                t(lang, "check_usage", chains=_chain_keys_label(chains))
+                + history_note(chains, lang),
                 reply_to=msg_id,
             )
             return
@@ -2611,8 +3353,9 @@ def handle_command(
         return
 
     if cmd in ("/skip", "/synclatest"):
-        # Fast-forward the monitor to the chain head, dropping the backlog.
-        # `/skip` with no arg applies to every chain; `/skip <chain>` to one.
+        # Fast-forward the monitor to the chain head, dropping the backlog —
+        # once the admin confirms. `/skip` with no arg applies to every
+        # chain; `/skip <chain>` to one.
         ctx, _rest = _resolve_chain_arg(chains, arg)
         if arg and ctx is None:
             telegram_send(
@@ -2624,18 +3367,14 @@ def handle_command(
             )
             return
         targets = [ctx] if ctx is not None else list(chains.values())
-        lines = [t(lang, "skip_title")]
-        for c in targets:
-            request_skip_to_head(c.key)
-            try:
-                head = str(c.w3.eth.block_number)
-            except Exception:  # noqa: BLE001
-                head = "?"
-            lines.append(
-                t(lang, "skip_line",
-                  chain=html.escape(c.display_name), head=head)
-            )
-        telegram_send(chat_id, "\n".join(lines), reply_to=msg_id)
+        confirm_text, anything = build_skip_confirm_text(targets, lang)
+        if not anything:
+            telegram_send(chat_id, t(lang, "skip_nothing"), reply_to=msg_id)
+            return
+        telegram_send(
+            chat_id, confirm_text, reply_to=msg_id,
+            reply_markup=skip_confirm_keyboard(lang, ctx.key if ctx is not None else "*"),
+        )
         return
 
     if cmd.startswith("/"):
@@ -2654,6 +3393,28 @@ def handle_command(
             reply_to=msg_id,
             reply_markup=chain_picker_keyboard(chains, short, lang),
         )
+        return
+    if _is_private(chat):
+        # Something else in a private chat: say what the bot can do with it.
+        # In groups the bot only speaks when spoken to.
+        if _ADDRESS_ONLY_RE.search(text):
+            key = "address_not_tx"
+        elif _HEX_FRAGMENT_RE.search(text):
+            key = "hash_incomplete"
+        else:
+            key = "text_hint"
+        telegram_send(chat_id, t(lang, key), reply_to=msg_id)
+
+
+def _delete_message(chat_id: int, message_id: int) -> None:
+    try:
+        requests.post(
+            f"{_telegram_base()}/deleteMessage",
+            json={"chat_id": chat_id, "message_id": message_id},
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        log.warning("deleteMessage failed: %s", exc)
 
 
 def handle_callback_query(
@@ -2671,28 +3432,33 @@ def handle_callback_query(
     if not callback_id:
         return
     if user_id is None or not is_whitelisted(user_id):
-        telegram_answer_callback(callback_id, "Forbidden")
+        telegram_answer_callback(callback_id, t(get_user_lang(user_id), "no_access_toast"))
         return
     if chat_id is None or message_id is None:
         telegram_answer_callback(callback_id)
         return
 
     lang = get_user_lang(user_id)
+    admin = is_admin(user_id)
+    if not admin and data.startswith(ADMIN_ONLY_CALLBACKS):
+        # A menu an admin opened in a group can be tapped by anyone there.
+        telegram_answer_callback(callback_id, t(lang, "admin_only_toast"))
+        return
 
     if data == "menu":
         telegram_answer_callback(callback_id)
         telegram_edit(
             chat_id, message_id,
             t(lang, "menu_title", chains=_chain_keys_label(chains)),
-            reply_markup=main_menu_keyboard(lang),
+            reply_markup=main_menu_keyboard(lang, admin),
         )
         return
 
     if data == "help":
         telegram_answer_callback(callback_id)
         telegram_edit(
-            chat_id, message_id, t(lang, "help", chains=_chain_keys_label(chains)),
-            reply_markup=main_menu_keyboard(lang),
+            chat_id, message_id, build_help_text(chains, lang, admin),
+            reply_markup=main_menu_keyboard(lang, admin),
         )
         return
 
@@ -2700,16 +3466,15 @@ def handle_callback_query(
         telegram_answer_callback(callback_id)
         telegram_edit(
             chat_id, message_id, build_status_text(chains, lang, user_id),
-            reply_markup=main_menu_keyboard(lang),
+            reply_markup=main_menu_keyboard(lang, admin),
         )
         return
 
     if data == "check_hint":
         telegram_answer_callback(callback_id)
         telegram_edit(
-            chat_id, message_id,
-            t(lang, "menu_check_hint", chains=_chain_keys_label(chains)),
-            reply_markup=main_menu_keyboard(lang),
+            chat_id, message_id, build_check_hint(chains, lang),
+            reply_markup=main_menu_keyboard(lang, admin),
         )
         return
 
@@ -2755,8 +3520,26 @@ def handle_callback_query(
         telegram_edit(
             chat_id, message_id,
             t(new_lang, "menu_title", chains=_chain_keys_label(chains)),
-            reply_markup=main_menu_keyboard(new_lang),
+            reply_markup=main_menu_keyboard(new_lang, admin),
         )
+        return
+
+    if data.startswith("skip_ok:"):
+        target = data.split(":", 1)[1]
+        if target == "*":
+            targets = list(chains.values())
+        elif target in chains:
+            targets = [chains[target]]
+        else:
+            telegram_answer_callback(callback_id)
+            return
+        telegram_answer_callback(callback_id, t(lang, "skip_done_toast"))
+        telegram_edit(chat_id, message_id, perform_skip(targets, lang))
+        return
+
+    if data == "skip_no":
+        telegram_answer_callback(callback_id, t(lang, "skip_canceled"))
+        telegram_edit(chat_id, message_id, t(lang, "skip_canceled"))
         return
 
     if data.startswith("check:"):
@@ -2779,7 +3562,7 @@ def handle_callback_query(
             result = check_transaction(ctx, tx_hash, lang)
         except Exception as exc:  # noqa: BLE001
             log.exception("check_transaction error: %s", exc)
-            result = t(lang, "rpc_error", err=_error_for_user(exc))
+            result = rpc_error_message(exc, lang)
         telegram_edit(chat_id, message_id, result)
         return
 
@@ -2787,26 +3570,12 @@ def handle_callback_query(
         _, _, short_id = data.partition(":")
         _pop_tx(short_id)
         telegram_answer_callback(callback_id, t(lang, "check_canceled"))
-        try:
-            requests.post(
-                f"{_telegram_base()}/deleteMessage",
-                json={"chat_id": chat_id, "message_id": message_id},
-                timeout=15,
-            )
-        except requests.RequestException as exc:
-            log.warning("deleteMessage failed: %s", exc)
+        _delete_message(chat_id, message_id)
         return
 
     if data == "close":
         telegram_answer_callback(callback_id)
-        try:
-            requests.post(
-                f"{_telegram_base()}/deleteMessage",
-                json={"chat_id": chat_id, "message_id": message_id},
-                timeout=15,
-            )
-        except requests.RequestException as exc:
-            log.warning("deleteMessage failed: %s", exc)
+        _delete_message(chat_id, message_id)
         return
 
     telegram_answer_callback(callback_id)
@@ -3026,24 +3795,62 @@ def _handle_distributor_logs(
         handled.add(key)
 
 
-def _record_poll_ok(ctx: ChainCtx) -> None:
+def _mark_caught_up(ctx: ChainCtx) -> None:
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        state.caught_up = True
+
+
+def _record_poll_ok(ctx: ChainCtx, caught_up: bool) -> None:
     state = _scan_state(ctx.key)
     with _scan_state_lock:
         recovered = state.poll_failures
+        alerted = state.failure_alerted
+        down_for = time.time() - state.failing_since if state.failing_since else 0.0
         state.poll_failures = 0
         state.last_error = ""
+        state.failing_since = 0.0
+        state.failure_alerted = False
+        state.caught_up = caught_up
     if recovered >= RPC_FAILURE_HINT_AFTER:
         log.info("[%s] Polling recovered after %d failed attempts", ctx.key, recovered)
+    if alerted:
+        notify_admins(
+            "health_recovered",
+            chain=html.escape(ctx.display_name),
+            span=lambda lang: humanize_span(down_for, lang),
+        )
 
 
 def _record_poll_failure(ctx: ChainCtx, exc: Exception, last_block: int) -> None:
     err = _scrub_for_user(_rpc_error_text(exc)) or type(exc).__name__
+    now = time.time()
     state = _scan_state(ctx.key)
     with _scan_state_lock:
         state.poll_failures += 1
         state.last_error = err
+        state.caught_up = False
         failures = state.poll_failures
+        if not state.failing_since:
+            state.failing_since = now
+        failing_for = now - state.failing_since
+        tell_admins = (
+            HEALTH_FAILURE_ALERT > 0
+            and not state.failure_alerted
+            and failing_for >= HEALTH_FAILURE_ALERT
+        )
+        if tell_admins:
+            state.failure_alerted = True
     log.exception("[%s] Chain monitor error: %s", ctx.key, exc)
+    if tell_admins:
+        notify_admins(
+            "health_failing",
+            chain=html.escape(ctx.display_name),
+            span=lambda lang: humanize_span(failing_for, lang),
+            n=failures,
+            block=last_block,
+            err=html.escape(err[:300], quote=False),
+        )
     if failures == RPC_FAILURE_HINT_AFTER or (
         failures > RPC_FAILURE_HINT_AFTER and failures % RPC_FAILURE_HINT_EVERY == 0
     ):
@@ -3101,9 +3908,11 @@ def chain_monitor(ctx: ChainCtx) -> None:
                 _forget_handled(handled, last_block)
                 with LAST_BLOCK_LOCK:
                     LAST_BLOCK_SEEN[ctx.key] = last_block
+                _mark_caught_up(ctx)
                 time.sleep(interval)
                 continue
             if safe_head <= last_block:
+                _mark_caught_up(ctx)
                 time.sleep(interval)
                 continue
 
@@ -3116,7 +3925,7 @@ def chain_monitor(ctx: ChainCtx) -> None:
             _forget_handled(handled, last_block)
             with LAST_BLOCK_LOCK:
                 LAST_BLOCK_SEEN[ctx.key] = last_block
-            _record_poll_ok(ctx)
+            _record_poll_ok(ctx, caught_up=last_block >= safe_head)
         except BlockNotFound:
             time.sleep(interval)
         except KeyboardInterrupt:
@@ -3136,11 +3945,19 @@ def telegram_listener(
 ) -> None:
     offset: int | None = None
     log.info(
-        "Telegram listener started (whitelist=%s, default_lang=%s, chains=%s)",
+        "Telegram listener started (whitelist=%s, admins=%s, default_lang=%s, chains=%s)",
         sorted(WHITELIST) if WHITELIST else "OPEN — accepting all users",
+        sorted(ADMINS) if ADMINS else "none",
         DEFAULT_LANG,
         list(chains.keys()),
     )
+    if not ADMINS:
+        log.warning(
+            "No TELEGRAM_ADMINS (or TELEGRAM_WHITELIST) set: nobody can change "
+            "settings from Telegram (/interval, /minamount, /skip, /activate...) "
+            "and health alerts only go to this log. Set TELEGRAM_ADMINS to your "
+            "Telegram user id (the bot's /id command shows it)."
+        )
     while True:
         try:
             params: dict[str, Any] = {
@@ -3312,6 +4129,14 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
         key, "DISPLAY_NAME",
         default=DEFAULT_DISPLAY_NAMES.get(key, key.upper()),
     )
+    # Unlike other settings an empty value means something here: no button.
+    raw_chart = os.getenv(f"{key.upper()}_CHART_URL")
+    chart_url = (
+        DEFAULT_CHART_URLS.get(key, "") if raw_chart is None
+        else _clean_env_value(raw_chart)
+    )
+    if chart_url and "{token}" not in chart_url:
+        chart_url += "{token}"
 
     w3 = _connect_with_retry(key, rpc_url)
     if w3 is None:
@@ -3348,6 +4173,8 @@ def _build_chain_ctx(key: str) -> ChainCtx | None:
         state_file=state_file,
         distributors_file=distributors_file,
         non_distributors_file=non_distributors_file,
+        chart_url=chart_url,
+        rpc_host=(urlsplit(rpc_url).hostname or "").lower(),
     )
 
 
@@ -3409,6 +4236,8 @@ def main() -> None:
     for ctx in chains.values():
         _load_distributors_for(ctx)
         _load_non_distributors_for(ctx)
+        _load_reminders_for(ctx)
+        _load_health_for(ctx)
 
     telegram_set_my_commands()
 
@@ -3423,6 +4252,12 @@ def main() -> None:
         threading.Thread(
             target=telegram_listener, args=(chains, default_chain),
             name="tg-listener", daemon=True,
+        )
+    )
+    threads.append(
+        threading.Thread(
+            target=housekeeping_loop, args=(chains,),
+            name="housekeeping", daemon=True,
         )
     )
     for th in threads:

@@ -22,6 +22,26 @@ Two background workers run together:
      names the token, the distributor, and the start/end timestamps.
   3. Polls `Withdrawn` events (owner pulled the funds back).
 - **Telegram listener** — long-polls `getUpdates` and serves commands.
+- **Housekeeping** — every 30 seconds, sends due claim reminders and checks
+  for chains that have gone quiet.
+
+Alerts are bilingual (zh + en). Claim-time alerts show how far away the
+window is (`(in 2h 30m)`, `(lasts 7d)`), and every alert has buttons for the
+token's explorer page and its OKX price chart (`<CHAIN>_CHART_URL`) above the
+two footer cards.
+
+For every round whose claim-time alert went out, the bot sends one more
+alert when claiming opens and one `CLAIM_END_REMINDER` (1 hour) before it
+closes (`CLAIM_REMINDERS`). Reminders are kept in
+`<STATE_DIR>/.reminders.<chain>.json`, so a restart neither repeats nor
+loses them; one that would go out more than 30 minutes late is skipped. When
+funds are withdrawn from the distributor, its reminders show what is left, or
+are dropped if nothing is.
+
+Admins get health alerts by private message: when a chain's polls have been
+failing for `HEALTH_FAILURE_ALERT` (15 minutes), again when it recovers, and
+when a caught-up chain has seen no Boost event at all for `HEALTH_IDLE_ALERT`
+(7 days) — maybe it's just quiet, maybe the factory moved to a new address.
 
 The default RPC is the free, keyless `https://bsc-rpc.publicnode.com`
 (see [RPC providers](#rpc-providers) for why, and for its limits).
@@ -70,28 +90,49 @@ Their TimeSet claim-window alerts are unaffected.
 
 ## Commands
 
-Only Telegram user IDs in `TELEGRAM_WHITELIST` get replies — everyone
-else is silently ignored. The bot is bilingual (zh / en); the default
-language is set via `DEFAULT_LANG` and each user can override their own
-preference with `/lang` or via the menu.
+Who may do what:
+
+- **Users** — everyone in `TELEGRAM_WHITELIST`, or everyone when it is
+  empty — can use the read-only commands: `/start`, `/menu`, `/check` (or
+  just send a tx hash), `/status`, `/lang`, `/id`, `/help`.
+- **Admins** — `TELEGRAM_ADMINS`, which defaults to `TELEGRAM_WHITELIST` —
+  can also change settings: `/activate`, `/deactivate`, `/subs`, `/preview`,
+  `/interval`, `/minamount`, `/skip`, and the matching menu buttons. Anyone
+  else trying them is told they are admin-only. With neither variable set,
+  nobody can change settings from Telegram (the reply says how to set
+  `TELEGRAM_ADMINS`).
+- **Everyone else** writing to the bot privately is told they have no
+  access, with their user id to send to an admin. In groups they are ignored.
+
+In a private chat the bot also answers anything that isn't a command: a
+cut-off tx hash or an address gets an explanation, other text a short hint.
+In groups it only answers commands and tx hashes.
+
+The bot is bilingual (zh / en); the default language is set via
+`DEFAULT_LANG` and each user can override their own preference with `/lang`
+or via the menu.
 
 | Command | Description |
 | --- | --- |
-| `/menu` | Interactive inline-button menu (status / help / check hint / language switch). |
-| `/check <tx_hash>` | Inspect a tx and report whether it hit `DistributorCreated` or `TimeSet`. On hit, returns the same details as a live alert. **Tip:** sending a bare tx hash (no `/check` prefix) does the same thing. |
-| `/activate [chat_id]` | Add the current chat (or the given chat_id) to the broadcast list. Whitelisted users only — add the bot to a group, send `/activate`, and alerts start flowing into that group. |
-| `/deactivate [chat_id]` | Remove the current chat (or given chat_id) from the broadcast list. |
-| `/subs` | List all chats currently receiving alerts. |
-| `/preview` | Send a sample DistributorCreated and TimeSet alert (with footer buttons) to the current chat. Use it to verify formatting after changing `FOOTER_BTN*` env vars or translations. Sends to the current chat only — does not fan out. |
-| `/interval [value]` | Show or change how often the chain monitor polls. Accepts `30s`, `3m`, `1h`, or a plain number of seconds. With no argument, opens an inline picker. Default is 3 minutes; bounded by `MIN_POLL_INTERVAL` / `MAX_POLL_INTERVAL`. |
-| `/minamount [value]` | Show or change the minimum token amount filter at runtime. Accepts `30000`, `30,000`, `30k`, `1.5m`, or `0` to disable. Applies to new-round, claim-time and withdrawal alerts; persisted across restarts. Seeded from `MIN_TOKEN_AMOUNT`. |
-| `/status` | Factory, chain id, head block, last processed, TimeSet scan mode, failed polls in a row (if any) with the RPC's error, uptime, current poll interval, min token amount, whitelist size, your language. |
+| `/start` | What the bot does, with the menu buttons. |
+| `/menu` | Interactive inline-button menu (status / help / check hint / language switch; poll interval for admins). |
+| `/check <tx_hash>` | Inspect a tx and report whether it holds a Boost event: new token (`DistributorCreated`), claim time (`TimeSet`) or withdrawal (`Withdrawn`). On hit, returns the same details as a live alert. RPC failures are explained in plain words — e.g. a tx older than publicnode's ~6 weeks of history. **Tip:** sending a bare tx hash (no `/check` prefix) does the same thing. |
+| `/activate [chat_id]` | *Admin.* Add the current chat (or the given chat_id) to the broadcast list — add the bot to a group, send `/activate`, and alerts start flowing into that group. |
+| `/deactivate [chat_id]` | *Admin.* Remove the current chat (or given chat_id) from the broadcast list. |
+| `/subs` | *Admin.* List all chats currently receiving alerts. |
+| `/preview` | *Admin.* Send a sample new-token alert, claim-time alert and claim-open reminder (with their buttons) to the current chat. Use it to verify formatting after changing `FOOTER_BTN*` env vars or translations. Sends to the current chat only — does not fan out. |
+| `/interval [value]` | *Admin.* Show or change how often the chain monitor polls. Accepts `30s`, `3m`, `1h`, or a plain number of seconds. With no argument, opens an inline picker. Default is 3 minutes; bounded by `MIN_POLL_INTERVAL` / `MAX_POLL_INTERVAL`. |
+| `/minamount [value]` | *Admin.* Show or change the minimum token amount filter at runtime. Accepts `30000`, `30,000`, `30k`, `1.5m`, or `0` to disable. Applies to new-round, claim-time and withdrawal alerts and to claim reminders; persisted across restarts. Seeded from `MIN_TOKEN_AMOUNT`. |
+| `/skip [chain]` | *Admin.* Jump to the latest block, dropping the unscanned backlog (all chains, or one). Shows how many blocks would be skipped and waits for a confirm button. |
+| `/status` | Factory, chain id, head block, last processed, TimeSet scan mode, failed polls in a row (if any) with the RPC's error, uptime, current poll interval, min token amount, whitelist and admin counts, your language. |
 | `/lang` | Switch your language (zh / en). |
 | `/id` | Returns your Telegram user id and the chat id (handy for whitelist setup). |
-| `/help` | Help text. |
+| `/help` | The commands you can use (admins also see theirs). |
 
 The bot also calls `setMyCommands` at startup so the `/` popup in
-Telegram clients lists these commands with bilingual descriptions.
+Telegram clients lists the user commands with bilingual descriptions;
+admins see the settings commands too in their private chat with the bot
+(after they have sent it `/start` once).
 
 The event ABIs used. Both signatures are matched, so distributors from either
 the legacy (V1) or current (V2) factory are detected:
@@ -149,6 +190,7 @@ will pick them up out of the box.
    TELEGRAM_TOKEN=...
    TELEGRAM_CHAT_ID=...
    TELEGRAM_WHITELIST=11111111,22222222
+   TELEGRAM_ADMINS=11111111
    ```
 
    Optionally override `RPC_URL`, `FACTORY_ADDRESS`, etc. Leaving
@@ -173,12 +215,9 @@ will pick them up out of the box.
 
 ### Getting your user id for the whitelist
 
-There's a chicken-and-egg problem: `/id` only works once you're already in
-the whitelist. Easiest paths:
-
-- DM [@userinfobot](https://t.me/userinfobot) — it tells you your id.
-- Or temporarily set `TELEGRAM_WHITELIST=` (empty) to accept all, send
-  `/id`, then add yourself and remove the empty value.
+Send the bot any private message: if you're not on the whitelist, it answers
+with your user id. Otherwise `/id` shows it, or DM
+[@userinfobot](https://t.me/userinfobot).
 
 ## Configuration reference
 
@@ -188,7 +227,13 @@ All settings are environment variables (see `.env.example`).
 | --- | --- | --- |
 | `TELEGRAM_TOKEN` | — | Bot token (required) |
 | `TELEGRAM_CHAT_ID` | — | Destination chat for alerts (required) |
-| `TELEGRAM_WHITELIST` | — | Comma-separated user IDs allowed to use commands. Empty = open. |
+| `TELEGRAM_WHITELIST` | — | Comma-separated user IDs allowed to use the bot. Empty = open to everyone (read-only commands). |
+| `TELEGRAM_ADMINS` | `TELEGRAM_WHITELIST` | Comma-separated user IDs allowed to change settings (`/interval`, `/minamount`, `/skip`, `/activate`…); they also get the health alerts. |
+| `CLAIM_REMINDERS` | `start,end` | Reminders sent for each alerted claim window: `start` (claiming opens), `end` (closes soon). Empty = none. |
+| `CLAIM_END_REMINDER` | `1h` | How long before a claim window closes the `end` reminder goes out. |
+| `HEALTH_FAILURE_ALERT` | `15m` | Tell the admins when a chain's polls have been failing this long (and when it recovers). `0` = never. |
+| `HEALTH_IDLE_ALERT` | `7d` | Tell the admins when a chain has seen no Boost event for this long. `0` = never. |
+| `<CHAIN>_CHART_URL` | bsc: `https://web3.okx.com/token/bsc/{token}` | Price-chart page behind the "📈 K线 Chart" alert button (`{token}` = token contract). Empty hides the button. |
 | `RPC_URL` | `https://bsc-rpc.publicnode.com` | Any EVM JSON-RPC endpoint that serves `eth_getLogs`. Use `{API_KEY}` placeholder for templating. |
 | `RPC_API_KEY` | — | Optional. Substituted into `RPC_URL` wherever `{API_KEY}` appears. |
 | `FACTORY_ADDRESS` | `0x000310fa…EAfD3,0x00306cEF…3FC0` | Factory contract(s) to watch. Comma-separate to track several factories at once. |
@@ -266,9 +311,10 @@ What publicnode's limits mean for the bot:
 - **At most 10,000 blocks per call**: keep `MAX_BLOCK_RANGE` ≤ `10000`.
 - **About 6 weeks of history**: older blocks need a paid token (HTTP 403,
   `Archive requests require a personal token`). If the saved block cursor is
-  older than that, polls keep failing — send `/skip` to resume from the head.
-  `/check` on a tx older than that (or one that doesn't exist) answers with
-  the same error.
+  older than that, polls keep failing — send `/skip` to resume from the head
+  (the admins get a health alert after `HEALTH_FAILURE_ALERT`). `/check` on a
+  tx older than that (or one that doesn't exist) explains that the tx may be
+  older than the node's history.
 
 ## Notes
 
