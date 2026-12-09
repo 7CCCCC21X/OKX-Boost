@@ -13,23 +13,37 @@ LANG_LABEL = {"zh": "🇨🇳 中文", "en": "🇺🇸 English"}
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "en": {
         # Help / menu
+        "start": (
+            "👋 <b>OKX Boost Monitor</b>\n"
+            "When OKX Boost lists a new token, sets a claim time or has funds "
+            "withdrawn, this bot posts it to the subscribed channels and groups.\n"
+            "\n"
+            "<b>You can:</b>\n"
+            "• Send a tx hash to check whether it's a Boost transaction\n"
+            "• /status — see how the bot is doing\n"
+            "• /lang — switch language / 切换语言\n"
+            "• /help — all commands"
+        ),
         "help": (
-            "<b>Distributor Monitor Bot</b>\n"
-            "Commands:\n"
-            "  /menu — show interactive menu\n"
-            "  /check &lt;chain&gt; &lt;tx_hash&gt; — check whether a tx hit DistributorCreated. "
-            "Available chains: <code>{chains}</code>\n"
-            "  /activate [chat_id] — start broadcasting alerts in this chat (or to a given chat_id)\n"
-            "  /deactivate [chat_id] — stop broadcasting alerts in this chat\n"
-            "  /subs — list all chats receiving alerts\n"
-            "  /preview [chain] — send a sample alert (with footer buttons) here for testing\n"
-            "  /interval [value] — show or change the poll interval (e.g. 3m, 30s)\n"
-            "  /minamount [value] — show or change the min token amount filter (e.g. 30000, 30k, 0 to disable)\n"
-            "  /skip [chain] — fast-forward to the latest block, dropping the backlog\n"
-            "  /status — bot status (per-chain)\n"
+            "<b>OKX Boost Monitor · Commands</b>\n"
+            "  /check &lt;chain&gt; &lt;tx_hash&gt; — check whether a tx is a Boost "
+            "transaction (or just send the hash)\n"
+            "  /status — how the bot is doing\n"
+            "  /menu — open the menu\n"
             "  /lang — switch language\n"
-            "  /id — your Telegram id and chat id\n"
+            "  /id — your user id and chat id\n"
             "  /help — this help\n"
+            "Chains: <code>{chains}</code>"
+        ),
+        "help_admin": (
+            "<b>Admin commands</b>\n"
+            "  /activate [chat_id] — start alerts in this chat (or the given one)\n"
+            "  /deactivate [chat_id] — stop alerts\n"
+            "  /subs — list every alert target\n"
+            "  /preview [chain] — send sample alerts (with buttons) here for testing\n"
+            "  /interval [value] — show or change the poll interval (e.g. 3m, 30s)\n"
+            "  /minamount [value] — show or change the min token amount (e.g. 30000, 30k, 0 to disable)\n"
+            "  /skip [chain] — jump to the latest block, dropping the backlog (asks first)\n"
             "\n"
             "💡 Subscribers receive alerts from every monitored chain; each alert is labeled with its chain."
         ),
@@ -40,9 +54,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_check_hint": (
             "Just paste a tx hash and tap a chain on the picker — easiest way.\n"
             "Or type <code>/check &lt;chain&gt; &lt;tx_hash&gt;</code> to skip the picker.\n"
-            "Available chains: <code>{chains}</code>\n"
-            "Example: <code>/check bsc 0x72e7b61f8ac3415468fbabeaea3e215bf86cc8ee6a1ace096091883fe001d2d1</code>"
+            "Available chains: <code>{chains}</code>{example}{note}"
         ),
+        "check_example": "Example: <code>{cmd}</code>",
+        "check_history_note": "💡 The default free RPC node only has about the last 6 weeks of transactions.",
         "btn_status": "📊 Status",
         "btn_help": "❓ Help",
         "btn_lang": "🌐 Language",
@@ -70,8 +85,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "💰 <b>Amount:</b> {amount}\n"
             "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
             "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
-            "🟢 <b>Start:</b> {start_time}\n"
-            "🔴 <b>End:</b> {end_time}\n"
+            "🟢 <b>Start:</b> {start_time}{start_rel}\n"
+            "🔴 <b>End:</b> {end_time}{end_rel}\n"
             "🔗 <a href=\"{tx_url}\">View transaction</a>"
         ),
         "timeset_hit": (
@@ -80,10 +95,58 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "💰 <b>Amount:</b> {amount}\n"
             "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
             "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
-            "🟢 <b>Start:</b> {start_time}\n"
-            "🔴 <b>End:</b> {end_time}\n"
+            "🟢 <b>Start:</b> {start_time}{start_rel}\n"
+            "🔴 <b>End:</b> {end_time}{end_rel}\n"
             "🔗 <a href=\"{tx_url}\">View transaction</a>"
         ),
+        # Withdrawn: the owner pulled the funds back out of a distributor
+        "withdrawn_alert": (
+            "💸 <b>[{chain_name}] Funds withdrawn</b>\n\n"
+            "🪙 <b>Token:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>Amount:</b> {amount}\n"
+            "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>Recipient:</b> <code>{to_address}</code>\n"
+            "⏱ <b>Time:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">View transaction</a>"
+        ),
+        "withdrawn_hit": (
+            "✅ <b>[{chain_name}] HIT — Funds withdrawn</b>\n\n"
+            "🪙 <b>Token:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>Amount:</b> {amount}\n"
+            "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>Recipient:</b> <code>{to_address}</code>\n"
+            "⏱ <b>Time:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">View transaction</a>"
+        ),
+        # Claim reminders: when a claim window opens / shortly before it ends
+        "reminder_start": (
+            "🟢 <b>[{chain_name}] Claiming is open</b>\n\n"
+            "🪙 <b>Token:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>Amount:</b> {amount}\n"
+            "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "🔴 <b>End:</b> {end_time}{end_rel}"
+        ),
+        "reminder_end": (
+            "⏳ <b>[{chain_name}] Claiming ends soon</b>\n\n"
+            "🪙 <b>Token:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>Amount:</b> {amount}\n"
+            "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "🔴 <b>End:</b> {end_time}{end_rel}"
+        ),
+        # Relative times after a claim window's start / end
+        "span_day": "{n}d",
+        "span_hour": "{n}h",
+        "span_minute": "{n}m",
+        "span_under_minute": "under a minute",
+        "rel_in": " (in {span})",
+        "rel_lasts": " (lasts {span})",
+        "rel_started": " (started)",
+        "rel_left": " ({span} left)",
+        "rel_ended": " (ended)",
         "timeset_unknown_token": "Unknown",
         # /check titles still use the old detailed format below
         "alert_title": "🚀 <b>New Distributor Deployed</b>",
@@ -99,7 +162,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "no_funding": "(no funding transfer in this tx)",
 
         # /check
-        "check_invalid": "❌ Invalid transaction hash. Expected format: 0x + 64 hex chars.",
+        "check_invalid": "❌ That's not a valid tx hash: it should be 0x followed by 64 hex characters.",
         "check_not_found": (
             "❌ Transaction not found on [{chain_name}]: <code>{tx}</code>\n"
             "RPC reports: chain id <code>{chain}</code>, head block <code>{head}</code>\n"
@@ -116,8 +179,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "<a href=\"{url}\">{tx}</a>"
         ),
         "check_no_event": (
-            "⚪ <b>Not a hit</b> on [{chain_name}] — no DistributorCreated (from "
-            "<code>{factory}</code>) or TimeSet event in this tx.\n"
+            "⚪ <b>[{chain_name}] Not a hit</b> — this isn't an OKX Boost transaction "
+            "(no new token, claim time or withdrawal).\n"
             "<a href=\"{url}\">{tx}</a>"
         ),
         "check_usage": "Usage: <code>/check &lt;chain&gt; &lt;tx_hash&gt;</code>\nOr paste a bare tx hash and tap a chain.\nAvailable chains: <code>{chains}</code>",
@@ -130,6 +193,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "check_canceled": "Canceled",
         "checking": "Querying on {chain}…",
         "rpc_error": "⚠️ RPC error: {err}",
+        "rpc_err_history": (
+            "⚠️ Couldn't find this transaction: it may be older than the RPC "
+            "node's history (the default free node keeps about the last 6 "
+            "weeks), or the hash or chain may be wrong."
+        ),
+        "rpc_err_timeout": "⚠️ The RPC node timed out. Please try again in a moment.",
+        "rpc_err_unreachable": "⚠️ Can't reach the RPC node right now. Please try again later.",
+        "rpc_err_rate_limit": "⚠️ The RPC node is rate-limiting us. Please try again in a moment.",
 
         # /status
         "status_title": "<b>Bot status</b>",
@@ -139,10 +210,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_head": "Head block",
         "status_last_processed": "Last processed",
         "status_distributors": "Distributors tracked",
+        "status_timeset": "TimeSet scan",
+        "status_timeset_chain": "whole chain (by topic)",
+        "status_timeset_known": "known distributors ({chunk} addresses per query)",
+        "status_timeset_refused": " — the RPC requires an address; whole-chain query re-checked in {min} min",
+        "status_timeset_paused": " — whole-chain query failing; retrying in {min} min",
+        "status_poll_errors": "{n} failed polls in a row",
         "status_uptime": "Uptime",
         "status_interval": "Poll interval",
         "status_min_amount": "Min token amount",
         "status_whitelist": "Whitelist size",
+        "status_admins": "Admins",
+        "status_none": "none",
         "status_open": "OPEN",
         "status_lang": "Your language",
 
@@ -172,8 +251,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Current: <b>{current}</b>\n"
             "\n"
             "Broadcasts (new round / claim time / withdrawal) whose funding "
-            "amount is below this are hidden. A claim-time alert with an "
-            "unknown amount counts as 0 and is hidden too.\n"
+            "amount is below this are hidden. A claim-time alert whose "
+            "amount can't be determined is still sent.\n"
             "\n"
             "Send <code>/minamount &lt;value&gt;</code> to change it, "
             "e.g. <code>/minamount 30000</code>, <code>/minamount 30k</code>, "
@@ -217,6 +296,64 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "skip_title": "⏭ Fast-forwarding to the latest block (backlog dropped):",
         "skip_line": "  • <b>{chain}</b> → head <code>{head}</code>",
         "skip_unknown_chain": "❌ Unknown chain <code>{chain}</code>. Available: <code>{chains}</code>",
+        "skip_confirm_title": "⚠️ <b>Skip to the latest block?</b>",
+        "skip_confirm_line": (
+            "  • <b>{chain}</b>: processed up to <code>{seen}</code>, head "
+            "<code>{head}</code> — <b>{n}</b> unscanned blocks would be skipped"
+        ),
+        "skip_confirm_line_unknown": "  • <b>{chain}</b>: block progress unavailable right now",
+        "skip_confirm_warning": "Events in skipped blocks will never be alerted. This can't be undone.",
+        "skip_nothing": "✅ Already at the latest block — nothing to skip.",
+        "btn_skip_confirm": "⏭ Skip",
+        "skip_canceled": "Skip canceled.",
+        "skip_done_toast": "Skipped",
+
+        # Access
+        "no_access": (
+            "🔒 You don't have access to this bot yet.\n"
+            "Your user id is <code>{user_id}</code> — send it to the admin to get access."
+        ),
+        "no_access_toast": "No access",
+        "admin_only": "🔒 Only admins can use this command.",
+        "admin_only_setup": (
+            "\nNo admin is configured yet: put your user id (see /id) in "
+            "<code>TELEGRAM_ADMINS</code>."
+        ),
+        "admin_only_toast": "Admins only",
+
+        # Private-chat replies to things that aren't commands
+        "text_hint": (
+            "Send a tx hash (0x followed by 64 hex characters) to check whether "
+            "it's a Boost transaction, or /menu for the menu."
+        ),
+        "hash_incomplete": (
+            "❌ That tx hash looks cut off: it should be 0x followed by 64 hex "
+            "characters. Check that you copied all of it."
+        ),
+        "address_not_tx": (
+            "ℹ️ That's an address, not a tx hash. Only tx hashes (0x followed "
+            "by 64 hex characters) can be checked."
+        ),
+
+        # Health alerts, sent to the admins
+        "health_failing": (
+            "⚠️ <b>[{chain}] Polling keeps failing</b>\n"
+            "No successful poll for {span} ({n} failures in a row). Alerts after "
+            "block <code>{block}</code> are on hold and will be sent once it recovers.\n"
+            "Last error: <code>{err}</code>\n"
+            "Send /status for details."
+        ),
+        "health_recovered": (
+            "✅ <b>[{chain}] Polling recovered</b>\n"
+            "It was down for about {span}. Alerts held back meanwhile are being "
+            "sent now, except for blocks skipped with /skip."
+        ),
+        "health_idle": (
+            "💤 <b>[{chain}] No Boost events for {span}</b>\n"
+            "No new token, claim time or withdrawal was seen in that time. It may "
+            "just be quiet; if Boost moved to a new factory contract, add its "
+            "address to <code>{env}</code>."
+        ),
 
         # Misc
         "unknown_cmd": "Unknown command. Try /help.",
@@ -224,23 +361,36 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "zh": {
         # Help / menu
+        "start": (
+            "👋 <b>OKX Boost 监控机器人</b>\n"
+            "OKX Boost 有新代币、设置领取时间或撤回资金时,"
+            "机器人会推送到订阅的频道和群。\n"
+            "\n"
+            "<b>你可以:</b>\n"
+            "• 直接发交易哈希,查询它是不是 Boost 交易\n"
+            "• /status 查看运行状态\n"
+            "• /lang 切换语言 / Switch language\n"
+            "• /help 查看全部命令"
+        ),
         "help": (
-            "<b>Distributor 监听机器人</b>\n"
-            "命令:\n"
-            "  /menu — 显示交互式菜单\n"
-            "  /check &lt;链&gt; &lt;交易哈希&gt; — 检查交易是否命中 DistributorCreated。"
-            "可用链: <code>{chains}</code>\n"
-            "  /activate [chat_id] — 在当前聊天激活推送(或为指定 chat_id)\n"
-            "  /deactivate [chat_id] — 停用当前聊天的推送\n"
-            "  /subs — 查看所有接收推送的聊天\n"
-            "  /preview [链] — 发送示例推送(含底部按钮)到当前聊天用于测试\n"
-            "  /interval [值] — 查看或修改查询频率(如 3m、30s)\n"
-            "  /minamount [值] — 查看或修改最低代币数量过滤(如 30000、30k,0 表示关闭)\n"
-            "  /skip [链] — 跳到最新区块,丢弃未扫描的区块\n"
-            "  /status — 查看机器人状态(按链分段)\n"
+            "<b>OKX Boost 监控机器人 · 命令</b>\n"
+            "  /check &lt;链&gt; &lt;交易哈希&gt; — 查询交易是不是 Boost 交易(也可以直接发哈希)\n"
+            "  /status — 查看运行状态\n"
+            "  /menu — 打开菜单\n"
             "  /lang — 切换语言\n"
-            "  /id — 我的 Telegram ID 和 Chat ID\n"
+            "  /id — 查看你的用户 ID 和聊天 ID\n"
             "  /help — 显示帮助\n"
+            "可用链: <code>{chains}</code>"
+        ),
+        "help_admin": (
+            "<b>管理员命令</b>\n"
+            "  /activate [chat_id] — 在当前聊天(或指定聊天)开启推送\n"
+            "  /deactivate [chat_id] — 停止推送\n"
+            "  /subs — 查看所有推送目标\n"
+            "  /preview [链] — 发送示例推送(含按钮)用于测试\n"
+            "  /interval [值] — 查看或修改查询频率(如 3m、30s)\n"
+            "  /minamount [值] — 查看或修改最低代币数量(如 30000、30k,0 表示关闭)\n"
+            "  /skip [链] — 跳到最新区块,丢弃未扫描的区块(会先确认)\n"
             "\n"
             "💡 订阅者会收到所有监听链的推送,每条消息都带链标签。"
         ),
@@ -251,9 +401,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_check_hint": (
             "直接粘贴交易哈希,然后在弹出的卡片上点击链 — 最方便。\n"
             "或者输入 <code>/check &lt;链&gt; &lt;交易哈希&gt;</code> 跳过卡片。\n"
-            "可用链: <code>{chains}</code>\n"
-            "示例: <code>/check bsc 0x72e7b61f8ac3415468fbabeaea3e215bf86cc8ee6a1ace096091883fe001d2d1</code>"
+            "可用链: <code>{chains}</code>{example}{note}"
         ),
+        "check_example": "示例: <code>{cmd}</code>",
+        "check_history_note": "💡 默认的免费 RPC 节点只能查最近约 6 周的交易。",
         "btn_status": "📊 状态",
         "btn_help": "❓ 帮助",
         "btn_lang": "🌐 语言",
@@ -281,8 +432,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "💰 <b>数量:</b> {amount}\n"
             "📜 <b>合约:</b> <code>{token_contract}</code>\n"
             "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
-            "🟢 <b>开始:</b> {start_time}\n"
-            "🔴 <b>结束:</b> {end_time}\n"
+            "🟢 <b>开始:</b> {start_time}{start_rel}\n"
+            "🔴 <b>结束:</b> {end_time}{end_rel}\n"
             "🔗 <a href=\"{tx_url}\">查看交易</a>"
         ),
         "timeset_hit": (
@@ -291,10 +442,58 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "💰 <b>数量:</b> {amount}\n"
             "📜 <b>合约:</b> <code>{token_contract}</code>\n"
             "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
-            "🟢 <b>开始:</b> {start_time}\n"
-            "🔴 <b>结束:</b> {end_time}\n"
+            "🟢 <b>开始:</b> {start_time}{start_rel}\n"
+            "🔴 <b>结束:</b> {end_time}{end_rel}\n"
             "🔗 <a href=\"{tx_url}\">查看交易</a>"
         ),
+        # Withdrawn: owner 从 distributor 撤回了资金
+        "withdrawn_alert": (
+            "💸 <b>[{chain_name}] 撤回资金</b>\n\n"
+            "🪙 <b>代币:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>数量:</b> {amount}\n"
+            "📜 <b>合约:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>接收地址:</b> <code>{to_address}</code>\n"
+            "⏱ <b>时间:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">查看交易</a>"
+        ),
+        "withdrawn_hit": (
+            "✅ <b>[{chain_name}] 命中 — 撤回资金</b>\n\n"
+            "🪙 <b>代币:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>数量:</b> {amount}\n"
+            "📜 <b>合约:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>接收地址:</b> <code>{to_address}</code>\n"
+            "⏱ <b>时间:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">查看交易</a>"
+        ),
+        # 领取提醒:领取开始时 / 结束前
+        "reminder_start": (
+            "🟢 <b>[{chain_name}] 现在可以领取了</b>\n\n"
+            "🪙 <b>代币:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>数量:</b> {amount}\n"
+            "📜 <b>合约:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "🔴 <b>结束:</b> {end_time}{end_rel}"
+        ),
+        "reminder_end": (
+            "⏳ <b>[{chain_name}] 领取即将结束</b>\n\n"
+            "🪙 <b>代币:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>数量:</b> {amount}\n"
+            "📜 <b>合约:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "🔴 <b>结束:</b> {end_time}{end_rel}"
+        ),
+        # 领取开始/结束时间后面的相对时间
+        "span_day": "{n} 天",
+        "span_hour": "{n} 小时",
+        "span_minute": "{n} 分钟",
+        "span_under_minute": "不到 1 分钟",
+        "rel_in": " ({span}后)",
+        "rel_lasts": " (持续 {span})",
+        "rel_started": " (已开始)",
+        "rel_left": " (还剩 {span})",
+        "rel_ended": " (已结束)",
         "timeset_unknown_token": "未知",
         # /check 详细格式仍保留下面的标题
         "alert_title": "🚀 <b>检测到新 Distributor 部署</b>",
@@ -310,7 +509,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "no_funding": "(本笔交易未发现转账)",
 
         # /check
-        "check_invalid": "❌ 无效的交易哈希。格式应为 0x + 64 位十六进制字符。",
+        "check_invalid": "❌ 交易哈希格式不对:应该是 0x 开头、共 66 位的十六进制字符。",
         "check_not_found": (
             "❌ [{chain_name}] 找不到此交易: <code>{tx}</code>\n"
             "当前 RPC: 链 ID <code>{chain}</code>,最新区块 <code>{head}</code>\n"
@@ -327,8 +526,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "<a href=\"{url}\">{tx}</a>"
         ),
         "check_no_event": (
-            "⚪ <b>[{chain_name}] 未命中</b> — 此交易中未找到来自 "
-            "<code>{factory}</code> 的 DistributorCreated 事件,也没有 TimeSet 事件。\n"
+            "⚪ <b>[{chain_name}] 未命中</b> — 这笔交易不是 OKX Boost 交易"
+            "(没有新增代币、设置领取时间或撤回资金)。\n"
             "<a href=\"{url}\">{tx}</a>"
         ),
         "check_usage": "用法: <code>/check &lt;链&gt; &lt;交易哈希&gt;</code>\n或直接粘贴交易哈希,然后点击想查询的链。\n可用链: <code>{chains}</code>",
@@ -341,6 +540,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "check_canceled": "已取消",
         "checking": "正在 {chain} 上查询…",
         "rpc_error": "⚠️ RPC 错误: {err}",
+        "rpc_err_history": (
+            "⚠️ 查不到这笔交易:它可能早于 RPC 节点保存的历史"
+            "(默认的免费节点只保留最近约 6 周),也可能是哈希或链选错了。"
+        ),
+        "rpc_err_timeout": "⚠️ RPC 节点响应超时,请稍后再试。",
+        "rpc_err_unreachable": "⚠️ 暂时连不上 RPC 节点,请稍后再试。",
+        "rpc_err_rate_limit": "⚠️ RPC 节点请求太多被限流了,请稍后再试。",
 
         # /status
         "status_title": "<b>机器人状态</b>",
@@ -350,10 +556,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_head": "最新区块",
         "status_last_processed": "已处理至",
         "status_distributors": "已记录 distributor",
+        "status_timeset": "TimeSet 扫描",
+        "status_timeset_chain": "全链按 topic 查询",
+        "status_timeset_known": "仅查已记录的 distributor(每次 {chunk} 个地址)",
+        "status_timeset_refused": " — RPC 要求指定地址,{min} 分钟后再试全链查询",
+        "status_timeset_paused": " — 全链查询连续失败,{min} 分钟后重试",
+        "status_poll_errors": "连续 {n} 次轮询失败",
         "status_uptime": "运行时长",
         "status_interval": "查询频率",
         "status_min_amount": "最低代币数量",
         "status_whitelist": "白名单数量",
+        "status_admins": "管理员数量",
+        "status_none": "未设置",
         "status_open": "未启用",
         "status_lang": "当前语言",
 
@@ -383,7 +597,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "当前: <b>{current}</b>\n"
             "\n"
             "新建分发 / 设置领取时间 / 撤回 等推送,若金额低于此值将不显示。"
-            "设置领取时间的消息若金额未知,按 0 处理,同样不显示。\n"
+            "设置领取时间的消息若无法确定金额,仍会推送。\n"
             "\n"
             "发送 <code>/minamount &lt;值&gt;</code> 修改,"
             "例如 <code>/minamount 30000</code>、<code>/minamount 30k</code>,"
@@ -426,6 +640,53 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "skip_title": "⏭ 正在跳到最新区块(已丢弃未扫描的区块):",
         "skip_line": "  • <b>{chain}</b> → 最新区块 <code>{head}</code>",
         "skip_unknown_chain": "❌ 未知链 <code>{chain}</code>。可用: <code>{chains}</code>",
+        "skip_confirm_title": "⚠️ <b>确认跳到最新区块?</b>",
+        "skip_confirm_line": (
+            "  • <b>{chain}</b>: 已处理至 <code>{seen}</code>,最新 <code>{head}</code>,"
+            "将跳过 <b>{n}</b> 个未扫描的区块"
+        ),
+        "skip_confirm_line_unknown": "  • <b>{chain}</b>: 暂时拿不到区块进度",
+        "skip_confirm_warning": "跳过的区块里的事件不会再推送,无法撤销。",
+        "skip_nothing": "✅ 已经是最新区块,不需要跳过。",
+        "btn_skip_confirm": "⏭ 确认跳过",
+        "skip_canceled": "已取消跳过。",
+        "skip_done_toast": "已跳过",
+
+        # 权限
+        "no_access": (
+            "🔒 你还没有使用这个机器人的权限。\n"
+            "你的用户 ID 是 <code>{user_id}</code>,把它发给管理员就能开通。"
+        ),
+        "no_access_toast": "没有权限",
+        "admin_only": "🔒 只有管理员可以用这个命令。",
+        "admin_only_setup": (
+            "\n还没有配置管理员:把你的用户 ID(发 /id 查看)填到 "
+            "<code>TELEGRAM_ADMINS</code>。"
+        ),
+        "admin_only_toast": "只有管理员可以操作",
+
+        # 私聊里收到的非命令消息
+        "text_hint": "发一个交易哈希(0x 开头,共 66 位)就能查询它是不是 Boost 交易,或者发 /menu 打开菜单。",
+        "hash_incomplete": "❌ 交易哈希不完整:应该是 0x 开头、共 66 位字符,请检查是不是少复制了一段。",
+        "address_not_tx": "ℹ️ 这是一个地址,不是交易哈希。目前只能查询交易哈希(0x 开头,共 66 位)。",
+
+        # 健康告警(私信管理员)
+        "health_failing": (
+            "⚠️ <b>[{chain}] 查询持续失败</b>\n"
+            "已经 {span}没能成功查询新区块(连续 {n} 次失败)。区块 "
+            "<code>{block}</code> 之后的推送暂停,恢复后会补发。\n"
+            "最近的错误: <code>{err}</code>\n"
+            "发 /status 查看详情。"
+        ),
+        "health_recovered": (
+            "✅ <b>[{chain}] 查询已恢复</b>\n"
+            "中断了约 {span}。暂停期间的推送正在补发,用 /skip 跳过的区块除外。"
+        ),
+        "health_idle": (
+            "💤 <b>[{chain}] 已经 {span}没有 Boost 事件</b>\n"
+            "这段时间没有发现新增代币、设置领取时间或撤回资金。可能只是最近没有新活动;"
+            "如果 Boost 换了新的工厂合约,需要把新地址加到 <code>{env}</code>。"
+        ),
 
         # Misc
         "unknown_cmd": "未知命令,请试试 /help。",
