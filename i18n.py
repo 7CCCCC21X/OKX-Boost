@@ -346,7 +346,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "health_recovered": (
             "✅ <b>[{chain}] Polling recovered</b>\n"
             "It was down for about {span}. Alerts held back meanwhile are being "
-            "sent now, except for blocks skipped with /skip."
+            "sent now, except for skipped blocks{old}."
         ),
         "rpc_fallback": (
             "⚠️ <b>[{chain}] Configured RPC refused, switched to a free one</b>\n"
@@ -359,6 +359,24 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_rpc_fallback": (
             "⚠️ <b>RPC:</b> using the free <code>{rpc}</code> "
             "(<code>{env}</code> was refused)"
+        ),
+        "recovered_old_events": " and events older than {span}",
+        "history_skipped": (
+            "⏭ <b>[{chain}] Skipped blocks the RPC no longer keeps</b>\n"
+            "The node doesn't serve logs that old, so blocks <code>{first}</code>–"
+            "<code>{last}</code> ({n} blocks{span}) can't be checked and their "
+            "events won't be alerted. Resumed from block <code>{resume}</code>.\n"
+            "To keep the full history after a long outage, point <code>{env}</code> "
+            "at an archive RPC."
+        ),
+        "history_span": ", about {span}",
+        "status_history_skipped": (
+            "⏭ <b>Skipped:</b> blocks <code>{first}</code>–<code>{last}</code> "
+            "({n}), older than the RPC keeps"
+        ),
+        "status_block_range": (
+            "ℹ️ <b>Block range:</b> {n} per query (the RPC refused "
+            "MAX_BLOCK_RANGE={max}; set it to {n})"
         ),
         "health_idle": (
             "💤 <b>[{chain}] No Boost events for {span}</b>\n"
@@ -692,7 +710,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         ),
         "health_recovered": (
             "✅ <b>[{chain}] 查询已恢复</b>\n"
-            "中断了约 {span}。暂停期间的推送正在补发,用 /skip 跳过的区块除外。"
+            "中断了约 {span}。暂停期间的推送正在补发,跳过的区块{old}除外。"
         ),
         "rpc_fallback": (
             "⚠️ <b>[{chain}] 配置的 RPC 节点用不了,已改用免费节点</b>\n"
@@ -705,6 +723,23 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_rpc_fallback": (
             "⚠️ <b>RPC:</b> 已改用免费节点 <code>{rpc}</code>"
             "(<code>{env}</code> 被拒绝)"
+        ),
+        "recovered_old_events": "和超过 {span}的旧事件",
+        "history_skipped": (
+            "⏭ <b>[{chain}] 已跳过节点查不到的区块</b>\n"
+            "节点不保留这么早的数据,第 <code>{first}</code>–<code>{last}</code> 块"
+            "(共 {n} 个区块{span})没法检查,里面的事件不会推送。"
+            "现在从第 <code>{resume}</code> 块继续。\n"
+            "想在长时间停机后也不漏事件,需要把 <code>{env}</code> 换成带归档数据的 RPC。"
+        ),
+        "history_span": ",约 {span}",
+        "status_history_skipped": (
+            "⏭ <b>已跳过:</b> 第 <code>{first}</code>–<code>{last}</code> 块"
+            "(共 {n} 个,节点没有这段数据)"
+        ),
+        "status_block_range": (
+            "ℹ️ <b>区块范围:</b> 每次查 {n} 个(节点不接受 MAX_BLOCK_RANGE={max},"
+            "可以改成 {n})"
         ),
         "health_idle": (
             "💤 <b>[{chain}] 已经 {span}没有 Boost 事件</b>\n"

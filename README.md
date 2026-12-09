@@ -54,6 +54,21 @@ not sent again. When the bot is behind (after downtime, or with a long
 per `MAX_BLOCK_RANGE`. After 3 failed iterations in a row it logs the error
 with a hint, and `/status` shows it.
 
+Two kinds of refusal fix themselves:
+
+- A block span the RPC refuses (publicnode: more than 10,000) is lowered to
+  the limit the error names and the range retried, so a `MAX_BLOCK_RANGE` set
+  too high doesn't stall the chain; the log and `/status` say what to set it
+  to.
+- When the saved cursor is older than the history the RPC keeps (free nodes
+  answer `Archive requests require a personal token`), the bot finds the
+  oldest block it still serves, skips there, tells the admins which blocks it
+  couldn't check, and carries on (`AUTO_SKIP_HISTORY`).
+
+While catching up after downtime, events older than `MAX_ALERT_AGE` (24
+hours) are recorded but not pushed, since weeks-old news would read as new;
+a claim window that hasn't ended yet is pushed anyway.
+
 The distributor → token map is persisted in `DISTRIBUTORS_FILE` so the
 bot can correlate TimeSet events to the right token across restarts.
 Set `BACKFILL_BLOCKS` > 0 on first deploy to backfill the store with
@@ -247,7 +262,9 @@ All settings are environment variables (see `.env.example`).
 | `MIN_POLL_INTERVAL` | `5` | Lower bound for `/interval`. |
 | `MAX_POLL_INTERVAL` | `3600` | Upper bound for `/interval`. |
 | `BLOCK_LOOKBACK` | `20` | Blocks to scan on first run when no state file exists |
-| `MAX_BLOCK_RANGE` | `1000` | Blocks per poll and per `eth_getLogs` call (publicnode: at most `10000`). |
+| `MAX_BLOCK_RANGE` | `1000` | Blocks per poll and per `eth_getLogs` call (publicnode: at most `10000`). A span the RPC refuses is lowered to the limit it names. |
+| `AUTO_SKIP_HISTORY` | `1` | When the saved block cursor is older than the history the RPC keeps, skip to the oldest block it serves and tell the admins. `0` = keep retrying until `/skip`. |
+| `MAX_ALERT_AGE` | `24h` | Events older than this (found while catching up) are recorded but not pushed; claim windows that haven't ended are pushed anyway. `0` = push everything. |
 | `CONFIRMATIONS` | `3` | Only scan blocks at least this many behind the head (reorgs, RPC backends trailing the head). |
 | `MIN_TOKEN_AMOUNT` | `30000` | Initial broadcast threshold (in token units); skip broadcast when funding amount is below this. Override at runtime via `/minamount`. Applies to DistributorCreated, TimeSet and Withdrawn alerts; a TimeSet whose funding amount can't be determined is broadcast anyway rather than dropped. `/check` always shows the result. Set to `0` to disable. |
 | `DISTRIBUTORS_FILE` | `.distributors.json` | Where the distributor → token map is persisted. |
@@ -322,10 +339,13 @@ What publicnode's limits mean for the bot:
 - **At most 10 addresses per call** (more is refused with HTTP 403): keep
   `LOGS_ADDRESS_CHUNK` at `10`. A bigger value left over from an older
   `.env` is lowered to 10 after the first refusal.
-- **At most 10,000 blocks per call**: keep `MAX_BLOCK_RANGE` ≤ `10000`.
-- **About 6 weeks of history**: older blocks need a paid token (HTTP 403,
+- **At most 10,000 blocks per call**: keep `MAX_BLOCK_RANGE` ≤ `10000`. A
+  bigger value is lowered to 10,000 after the first refusal.
+- **Limited history**: about 6 weeks on BSC (43 days, measured 2026-12), less
+  on Ethereum and Base. Older blocks need a paid token (HTTP 403,
   `Archive requests require a personal token`). If the saved block cursor is
-  older than that, polls keep failing — send `/skip` to resume from the head
+  older than that, the bot skips to the oldest block the node serves and tells
+  the admins; with `AUTO_SKIP_HISTORY=0` polls keep failing until `/skip`
   (the admins get a health alert after `HEALTH_FAILURE_ALERT`). `/check` on a
   tx older than that (or one that doesn't exist) explains that the tx may be
   older than the node's history.

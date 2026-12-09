@@ -329,6 +329,13 @@ DEFAULT_CHAT_IDS = _parse_chat_ids(TELEGRAM_CHAT_ID)
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "180"))  # default 3 min
 BLOCK_LOOKBACK = int(os.getenv("BLOCK_LOOKBACK", "20"))
 MAX_BLOCK_RANGE = int(os.getenv("MAX_BLOCK_RANGE", "1000"))
+# When the saved block progress is older than the history the RPC keeps (free
+# nodes answer "Archive requests require a personal token"), skip ahead to
+# the oldest block it still serves and tell the admins, instead of retrying
+# the refused blocks until someone sends /skip. 0 = hold and retry.
+AUTO_SKIP_HISTORY = os.getenv("AUTO_SKIP_HISTORY", "1").strip().lower() not in (
+    "0", "false", "no", "off",
+)
 # Only scan blocks at least this many blocks behind the head. Guards against
 # reorgs and against load-balanced public RPCs whose backends trail the head a
 # little: those either reject a range past their own head or quietly return
@@ -551,6 +558,12 @@ class _ScanState:
     # Addresses per eth_getLogs, once the RPC refused LOGS_ADDRESS_CHUNK
     # (0 = LOGS_ADDRESS_CHUNK)
     address_chunk: int = 0
+    # Blocks per eth_getLogs, once the RPC refused MAX_BLOCK_RANGE
+    # (0 = MAX_BLOCK_RANGE)
+    block_range: int = 0
+    # This run's skip past history the RPC no longer keeps, for /status:
+    # (first block, last block, time.time() of the latest skip)
+    history_skipped: tuple[int, int, float] | None = None
     # Consecutive failed polls and the latest error (user-safe)
     poll_failures: int = 0
     last_error: str = ""
@@ -981,6 +994,96 @@ def _lower_address_chunk(ctx: ChainCtx, sent: int, exc: Exception) -> bool:
     return True
 
 
+# An RPC refusing the block span of an eth_getLogs: publicnode's "query
+# exceeds max block range 10000" (and "exceed maximum block range: 50000"
+# past 50000), geth's "exceed maximum block range: 5000", Alchemy's "up to a
+# 2K block range", QuickNode's "limited to a 10,000 range", drpc's "ranges
+# over 100 blocks are not supported", Infura's "query returned more than
+# 10000 results"...
+_BLOCK_RANGE_RE = re.compile(
+    r"(?:exceed|max(?:imum)?|limit|too (?:large|wide|big|many)|at most|up to"
+    r"|over|more than)[^.;]{0,40}?\bblocks?\b"
+    r"|\bblock range\b[^.;]{0,30}?(?:too (?:large|wide|big)|exceed|limit|allowed"
+    r"|at most|up to|max)"
+    r"|\b(?:blocks?|range) (?:is )?too (?:large|wide|big)"
+    r"|limited to (?:an? )?[\d,]+k? (?:blocks? )?range"
+    r"|more than [\d,]+ results",
+    re.I,
+)
+_RPC_CODE_RE = re.compile(r"""['"]?code['"]?\s*[:=]\s*-?\d+""")
+# Whole numbers in an error message ("10000", "10,000", "2K"), not the
+# digits of a hex value or a version
+_NUMBER_RE = re.compile(r"(?<![\w.])(\d[\d,]*\d|\d)(k?)(?!\w|\.\d)", re.I)
+
+
+def _block_range_limit(err: str, span: int) -> int | None:
+    """When an RPC error refuses an eth_getLogs over `span` blocks, the span
+    to ask for next: the largest number under `span` that the error names
+    (its limit), else half of `span`. None for any other error, including
+    history the RPC no longer keeps and rate limits that mention blocks."""
+    if (
+        not _BLOCK_RANGE_RE.search(err)
+        or _RPC_HISTORY_RE.search(err)
+        or _RPC_RATE_LIMIT_RE.search(err)
+    ):
+        return None
+    sizes = [
+        int(digits.replace(",", "")) * (1000 if k else 1)
+        for digits, k in _NUMBER_RE.findall(_RPC_CODE_RE.sub("", err))
+    ]
+    below = [n for n in sizes if 0 < n < span]
+    return max(below) if below else max(1, span // 2)
+
+
+def _block_range(ctx: ChainCtx) -> int:
+    """Blocks per eth_getLogs on this chain."""
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        return state.block_range or max(1, MAX_BLOCK_RANGE)
+
+
+def _lower_block_range(ctx: ChainCtx, span: int, exc: Exception) -> bool:
+    """After an eth_getLogs over `span` blocks failed with `exc`: if the RPC
+    refused that many blocks, ask for fewer from now on and return True (the
+    caller retries). False for any other error."""
+    text = _rpc_error_text(exc)
+    size = _block_range_limit(text, span) if span > 1 else None
+    if size is None:
+        return False
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        if state.block_range:
+            size = min(size, state.block_range)
+        state.block_range = size
+    log.warning(
+        "[%s] The RPC refused eth_getLogs over %d blocks (%s); asking for %d "
+        "per call from now on. Set MAX_BLOCK_RANGE=%d to start there.",
+        ctx.key, span, _scrub_for_user(text), size, size,
+    )
+    return True
+
+
+def _get_logs(
+    ctx: ChainCtx, flt: dict[str, Any], from_block: int, to_block: int,
+) -> list[LogReceipt]:
+    """eth_getLogs with filter `flt` over blocks [from_block, to_block], in as
+    many calls as the chain's block span needs. A span the RPC refuses is
+    lowered and the call retried (see _lower_block_range); any other failure
+    raises."""
+    out: list[LogReceipt] = []
+    start = from_block
+    while start <= to_block:
+        end = min(to_block, start + _block_range(ctx) - 1)
+        try:
+            out.extend(ctx.w3.eth.get_logs({**flt, "fromBlock": start, "toBlock": end}))
+        except Exception as exc:  # noqa: BLE001
+            if not _lower_block_range(ctx, end - start + 1, exc):
+                raise
+            continue
+        start = end + 1
+    return out
+
+
 def get_logs_chunked(
     ctx: ChainCtx,
     addresses: list[str],
@@ -991,21 +1094,19 @@ def get_logs_chunked(
     """eth_getLogs over `addresses`, `_address_chunk` addresses per call, for
     logs whose topic0 is any of `topic0s`. Returns them in chain order.
 
-    When the RPC refuses the number of addresses, the chunk shrinks and the
-    call is retried. Any other failure raises rather than returning a partial
-    result, so a caller never advances past logs it didn't get to see.
+    When the RPC refuses the number of addresses (or the block span, see
+    _get_logs), it shrinks and the call is retried. Any other failure raises
+    rather than returning a partial result, so a caller never advances past
+    logs it didn't get to see.
     """
     out: list[LogReceipt] = []
     pending = list(addresses)
     while pending:
         chunk = pending[:_address_chunk(ctx)]
         try:
-            out.extend(ctx.w3.eth.get_logs({
-                "fromBlock": from_block,
-                "toBlock": to_block,
-                "address": chunk,
-                "topics": [topic0s],
-            }))
+            out.extend(_get_logs(
+                ctx, {"address": chunk, "topics": [topic0s]}, from_block, to_block,
+            ))
         except Exception as exc:  # noqa: BLE001
             if not _lower_address_chunk(ctx, len(chunk), exc):
                 raise
@@ -1700,6 +1801,27 @@ def _block_timestamp(ctx: ChainCtx, block_number: int) -> int | None:
         return None
 
 
+# Events mined longer ago than this are recorded (distributors, claim windows,
+# reminders) but not pushed: after downtime the bot catches up on the blocks
+# it missed, and weeks-old news would read as new. A claim window that hasn't
+# ended yet is still pushed. 0 = push everything.
+MAX_ALERT_AGE = _duration_env("MAX_ALERT_AGE", "24h")
+
+
+def _too_old_to_alert(ctx: ChainCtx, kind: str, block_ts: int | None, tx_hash: str) -> bool:
+    """Whether an event mined at `block_ts` is past MAX_ALERT_AGE (logged)."""
+    if MAX_ALERT_AGE <= 0 or block_ts is None:
+        return False
+    age = time.time() - block_ts
+    if age <= MAX_ALERT_AGE:
+        return False
+    log.info(
+        "[%s] Not alerting %s from %s (%s ago, over MAX_ALERT_AGE) tx=%s",
+        ctx.key, kind, format_block_time(block_ts), humanize_span(age, "en"), tx_hash,
+    )
+    return True
+
+
 def handle_event(ctx: ChainCtx, event: EventData) -> None:
     args = event["args"]
     tx_hash = _to_hex(event["transactionHash"])
@@ -1739,6 +1861,8 @@ def handle_event(ctx: ChainCtx, event: EventData) -> None:
             "[%s] Filtered DistributorCreated: amount=%s %s < threshold=%s tx=%s",
             ctx.key, amount_human, meta["symbol"], min_amount, tx_hash,
         )
+        return
+    if _too_old_to_alert(ctx, "DistributorCreated", block_ts, tx_hash):
         return
 
     block_time = format_block_time(block_ts) if block_ts is not None else "?"
@@ -1830,7 +1954,7 @@ def _reverse_scan_for_creation(
     lowest = max(0, end_block - REVERSE_LOOKUP_BLOCKS)
     cursor = end_block
     while cursor >= lowest:
-        from_block = max(lowest, cursor - MAX_BLOCK_RANGE + 1)
+        from_block = max(lowest, cursor - _block_range(ctx) + 1)
         try:
             logs = get_logs_chunked(
                 ctx, list(ctx.factory_addresses), DISTRIBUTOR_CREATED_TOPICS,
@@ -2073,10 +2197,8 @@ def handle_timeset(ctx: ChainCtx, raw_log: LogReceipt) -> None:
     tx_hash = _to_hex(raw_log["transactionHash"])
     token = info["token"]
     meta = get_token_meta(ctx, token)
-    note_boost_event(
-        ctx, "timeset", raw_log["blockNumber"], tx_hash,
-        _block_timestamp(ctx, raw_log["blockNumber"]),
-    )
+    block_ts = _block_timestamp(ctx, raw_log["blockNumber"])
+    note_boost_event(ctx, "timeset", raw_log["blockNumber"], tx_hash, block_ts)
 
     # Apply the same broadcast threshold as DistributorCreated/Withdrawn so
     # small claim windows don't spam the channel. TimeSet logs carry no amount,
@@ -2110,6 +2232,10 @@ def handle_timeset(ctx: ChainCtx, raw_log: LogReceipt) -> None:
                 "threshold=%s tx=%s",
                 ctx.key, distributor, min_amount, tx_hash,
             )
+    # An old claim window is still news while it's open or yet to come.
+    if end_time <= time.time() and _too_old_to_alert(ctx, "TimeSet", block_ts, tx_hash):
+        drop_claim_reminders(ctx, distributor)
+        return
 
     msg = format_bilingual_timeset_alert(
         ctx,
@@ -2247,6 +2373,8 @@ def handle_withdrawn(ctx: ChainCtx, raw_log: LogReceipt) -> None:
             "[%s] Filtered Withdrawn: amount=%s %s < threshold=%s tx=%s",
             ctx.key, amount_human, meta["symbol"], min_amount, tx_hash,
         )
+        return
+    if _too_old_to_alert(ctx, "Withdrawn", block_ts, tx_hash):
         return
 
     block_time = format_block_time(block_ts) if block_ts is not None else "?"
@@ -2829,6 +2957,8 @@ def _status_section(ctx: ChainCtx, lang: str) -> str:
         paused_for = state.topic_paused_until - time.monotonic()
         refused = state.topic_refused
         chunk = state.address_chunk or LOGS_ADDRESS_CHUNK
+        block_range = state.block_range
+        history_skipped = state.history_skipped
         poll_failures = state.poll_failures
         last_error = state.last_error
     if TIMESET_SCAN == "auto" and paused_for <= 0:
@@ -2855,6 +2985,14 @@ def _status_section(ctx: ChainCtx, lang: str) -> str:
         text += "\n  " + t(
             lang, "status_rpc_fallback",
             rpc=html.escape(ctx.rpc_host), env=ctx.rpc_fallback_from,
+        )
+    if block_range:
+        text += "\n  " + t(lang, "status_block_range", n=block_range, max=MAX_BLOCK_RANGE)
+    if history_skipped:
+        first, last, _when = history_skipped
+        text += "\n  " + t(
+            lang, "status_history_skipped",
+            first=first, last=last, n=f"{last - first + 1:,}",
         )
     if poll_failures:
         text += (
@@ -3678,7 +3816,7 @@ def backfill_distributors(
     cursor = start
     added_before = distributor_count(ctx)
     while cursor <= head_block:
-        end = min(head_block, cursor + MAX_BLOCK_RANGE - 1)
+        end = min(head_block, cursor + _block_range(ctx) - 1)
         try:
             logs = get_logs_chunked(
                 ctx, list(ctx.factory_addresses), DISTRIBUTOR_CREATED_TOPICS,
@@ -3788,11 +3926,7 @@ def _get_timeset_logs_by_topic(
         if time.monotonic() < state.topic_paused_until:
             return None
     try:
-        logs = ctx.w3.eth.get_logs({
-            "fromBlock": from_block,
-            "toBlock": to_block,
-            "topics": [TIMESET_TOPIC],
-        })
+        logs = _get_logs(ctx, {"topics": [TIMESET_TOPIC]}, from_block, to_block)
     except Exception as exc:  # noqa: BLE001
         text = _rpc_error_text(exc)
         err = _scrub_for_user(text) or type(exc).__name__
@@ -3886,6 +4020,10 @@ def _record_poll_ok(ctx: ChainCtx, caught_up: bool) -> None:
             "health_recovered",
             chain=html.escape(ctx.display_name),
             span=lambda lang: humanize_span(down_for, lang),
+            old=lambda lang: (
+                t(lang, "recovered_old_events", span=humanize_span(MAX_ALERT_AGE, lang))
+                if MAX_ALERT_AGE > 0 else ""
+            ),
         )
 
 
@@ -3927,14 +4065,138 @@ def _record_poll_failure(ctx: ChainCtx, exc: Exception, last_block: int) -> None
             "held after block %s until one succeeds. If the RPC rejects "
             "eth_getLogs (the official bsc-dataseed nodes answer 'limit "
             "exceeded' to every one), point %s_RPC_URL at an endpoint that "
-            "serves it%s. If that block is older than the RPC's "
-            "log history (publicnode keeps about 6 weeks), send /skip %s to "
-            "resume from the head. If it refuses the block range, lower "
+            "serves it%s. If that block is older than the RPC's log history "
+            "(publicnode's BSC node keeps about 6 weeks, its ETH and Base nodes "
+            "much less) and the bot didn't skip ahead by itself "
+            "(AUTO_SKIP_HISTORY), send /skip %s to resume from the head. If it "
+            "refuses the block range in words the bot doesn't recognize, lower "
             "MAX_BLOCK_RANGE (publicnode: at most 10000).",
             ctx.key, failures, err, last_block, ctx.key.upper(),
             f", or delete it to use the free {default_rpc}" if default_rpc else "",
             ctx.key,
         )
+
+
+def _is_history_error(exc: BaseException) -> bool:
+    """Whether the RPC refused because the blocks are older than the history
+    it keeps ("Archive requests require a personal token", "pruned"...)."""
+    return bool(_RPC_HISTORY_RE.search(_rpc_error_text(exc)))
+
+
+def _probe_w3(ctx: ChainCtx) -> Web3:
+    """A Web3 on the chain's RPC that doesn't retry failed requests: web3
+    retries an HTTP error five times (about 2 s), and probing for history the
+    RPC no longer keeps gets one refusal after another."""
+    uri = getattr(ctx.w3.provider, "endpoint_uri", None)
+    if not uri:
+        return ctx.w3
+    return Web3(Web3.HTTPProvider(
+        uri, request_kwargs={"timeout": 30}, exception_retry_configuration=None,
+    ))
+
+
+def _serves_logs(w3: Web3, ctx: ChainCtx, block: int) -> bool | None:
+    """Whether the RPC still serves logs for `block`: True, False when it
+    answers that the block is history it no longer keeps, None on any other
+    error."""
+    try:
+        w3.eth.get_logs({
+            "fromBlock": block,
+            "toBlock": block,
+            "address": ctx.factory_addresses[0],
+        })
+    except Exception as exc:  # noqa: BLE001
+        return False if _is_history_error(exc) else None
+    return True
+
+
+def _oldest_served_block(ctx: ChainCtx, refused: int, head: int) -> int | None:
+    """The oldest block after `refused` whose logs the RPC serves, found by
+    bisection between `refused` (history it no longer keeps) and `head`. None
+    when that doesn't hold (`refused` is served after all, or `head` isn't) or
+    a probe fails for another reason."""
+    w3 = _probe_w3(ctx)
+    if head <= refused or _serves_logs(w3, ctx, refused) is not False:
+        return None
+    if _serves_logs(w3, ctx, head) is not True:
+        return None
+    lo, hi = refused, head
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        served = _serves_logs(w3, ctx, mid)
+        if served is None:
+            return None
+        if served:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+# Blocks to start past the oldest one the RPC serves, at least: its history
+# moves on while the bot looks for where it starts, and a load-balanced RPC's
+# backends needn't agree on it to the block.
+HISTORY_SKIP_MARGIN = 20
+# Skips this close together are one gap: the admins hear about the first only.
+HISTORY_SKIP_QUIET = 1800.0
+
+
+def _skip_unserved_history(ctx: ChainCtx, last_block: int, safe_head: int) -> int | None:
+    """After a poll from last_block + 1 failed because the RPC no longer keeps
+    that history: the block to continue after, past the blocks it can't serve,
+    with the admins told what was skipped. None to keep last_block and retry
+    (the oldest block it serves couldn't be found)."""
+    first = last_block + 1
+    oldest = _oldest_served_block(ctx, first, safe_head)
+    if oldest is None:
+        log.warning(
+            "[%s] The RPC refuses blocks from %s as history it doesn't keep, but "
+            "the oldest block it serves couldn't be found; retrying.",
+            ctx.key, first,
+        )
+        return None
+    head = safe_head
+    try:
+        head = max(safe_head, ctx.w3.eth.block_number - CONFIRMATIONS)
+    except Exception:  # noqa: BLE001
+        pass
+    margin = max(HISTORY_SKIP_MARGIN, (head - oldest) // 100) + 2 * (head - safe_head)
+    resume_from = min(head, oldest + margin)
+    skipped = resume_from - first
+    span_s: float | None = None
+    if head > resume_from:
+        t_from = _block_timestamp(ctx, resume_from)
+        t_head = _block_timestamp(ctx, head)
+        if t_from is not None and t_head is not None and t_head > t_from:
+            span_s = (t_head - t_from) / (head - resume_from) * skipped
+    now = time.time()
+    state = _scan_state(ctx.key)
+    with _scan_state_lock:
+        prev = state.history_skipped
+        joined = prev is not None and prev[1] == last_block and now - prev[2] < HISTORY_SKIP_QUIET
+        state.history_skipped = (prev[0] if joined else first, resume_from - 1, now)
+    log.warning(
+        "[%s] The RPC no longer keeps logs for blocks %s-%s (%d blocks%s): "
+        "skipped them, resuming from block %s. Their events can't be alerted. "
+        "To keep the full history, use an archive RPC; AUTO_SKIP_HISTORY=0 "
+        "holds and retries instead.",
+        ctx.key, first, resume_from - 1, skipped,
+        f", about {humanize_span(span_s, 'en')}" if span_s else "", resume_from,
+    )
+    if not joined:
+        notify_admins(
+            "history_skipped",
+            chain=html.escape(ctx.display_name),
+            first=first,
+            last=resume_from - 1,
+            n=f"{skipped:,}",
+            span=lambda lang: (
+                t(lang, "history_span", span=humanize_span(span_s, lang)) if span_s else ""
+            ),
+            resume=resume_from,
+            env=_env_source(ctx.key, "RPC_URL", ctx.key == "bsc"),
+        )
+    return resume_from - 1
 
 
 def chain_monitor(ctx: ChainCtx) -> None:
@@ -3994,7 +4256,7 @@ def chain_monitor(ctx: ChainCtx) -> None:
                 continue
 
             from_block = last_block + 1
-            to_block = min(safe_head, from_block + MAX_BLOCK_RANGE - 1)
+            to_block = min(safe_head, from_block + _block_range(ctx) - 1)
             _scan_range(ctx, from_block, to_block, handled)
 
             last_block = to_block
@@ -4008,6 +4270,20 @@ def chain_monitor(ctx: ChainCtx) -> None:
         except KeyboardInterrupt:
             return
         except Exception as exc:  # noqa: BLE001
+            resume = None
+            if AUTO_SKIP_HISTORY and _is_history_error(exc):
+                try:
+                    resume = _skip_unserved_history(ctx, last_block, safe_head)
+                except Exception as skip_exc:  # noqa: BLE001
+                    # Never let this end the worker (that stops the bot)
+                    log.warning("[%s] Skipping unserved history failed: %s", ctx.key, skip_exc)
+            if resume is not None:
+                last_block = resume
+                save_last_block(ctx, last_block)
+                _forget_handled(handled, last_block)
+                with LAST_BLOCK_LOCK:
+                    LAST_BLOCK_SEEN[ctx.key] = last_block
+                continue
             _record_poll_failure(ctx, exc, last_block)
             time.sleep(interval * 2)
         else:
