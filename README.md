@@ -66,8 +66,9 @@ Two kinds of refusal fix themselves:
   couldn't check, and carries on (`AUTO_SKIP_HISTORY`).
 
 While catching up after downtime, events older than `MAX_ALERT_AGE` (24
-hours) are recorded but not pushed, since weeks-old news would read as new;
-a claim window that hasn't opened yet is pushed anyway.
+hours) are recorded but never pushed, since day-old news would read as new.
+That includes claim times whose window has yet to open, and those windows get
+no reminders.
 
 The distributor → token map is persisted in `DISTRIBUTORS_FILE` so the
 bot can correlate TimeSet events to the right token across restarts.
@@ -264,7 +265,7 @@ All settings are environment variables (see `.env.example`).
 | `BLOCK_LOOKBACK` | `20` | Blocks to scan on first run when no state file exists |
 | `MAX_BLOCK_RANGE` | `1000` | Blocks per poll and per `eth_getLogs` call (publicnode: at most `10000`). A span the RPC refuses is lowered to the limit it names. |
 | `AUTO_SKIP_HISTORY` | `1` | When the saved block cursor is older than the history the RPC keeps, skip to the oldest block it serves and tell the admins. `0` = keep retrying until `/skip`. |
-| `MAX_ALERT_AGE` | `24h` | Events older than this (found while catching up) are recorded but not pushed; claim windows that haven't opened yet are pushed anyway. `0` = push everything. |
+| `MAX_ALERT_AGE` | `24h` | Events older than this (found while catching up) are recorded but not pushed, claim times included, and get no reminders. `0` = push everything. |
 | `CONFIRMATIONS` | `3` | Only scan blocks at least this many behind the head (reorgs, RPC backends trailing the head). |
 | `MIN_TOKEN_AMOUNT` | `30000` | Initial broadcast threshold (in token units); skip broadcast when funding amount is below this. Override at runtime via `/minamount`. Applies to DistributorCreated, TimeSet and Withdrawn alerts; a TimeSet whose funding amount can't be determined is broadcast anyway rather than dropped. `/check` always shows the result. Set to `0` to disable. |
 | `DISTRIBUTORS_FILE` | `.distributors.json` | Where the distributor → token map is persisted. |
