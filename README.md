@@ -13,34 +13,56 @@ events and pushes a Telegram alert containing:
 
 Two background workers run together:
 
-- **Chain monitor** — each iteration:
+- **Chain monitor** — each iteration, over the blocks since the last one
+  (up to `MAX_BLOCK_RANGE`, stopping `CONFIRMATIONS` blocks short of the
+  head):
   1. Polls `eth_getLogs` for new `DistributorCreated` events from the
      factory and pushes a compact alert (token, amount, tx, time).
-  2. Polls every distributor in the local store for `TimeSet` events
-     and pushes a "claim time set" alert that names the token, the
-     distributor, and the start/end timestamps.
+  2. Polls `TimeSet` events and pushes a "claim time set" alert that
+     names the token, the distributor, and the start/end timestamps.
+  3. Polls `Withdrawn` events (owner pulled the funds back).
 - **Telegram listener** — long-polls `getUpdates` and serves commands.
+
+The default RPC is the free, keyless `https://bsc-rpc.publicnode.com`
+(see [RPC providers](#rpc-providers) for why, and for its limits).
+
+If any `eth_getLogs` of an iteration fails, the block cursor stays put and
+the same blocks are retried on the next iteration, so an RPC hiccup delays
+alerts instead of dropping them; alerts already sent for those blocks are
+not sent again. When the bot is behind (after downtime, or with a long
+`/interval`), it polls again right away instead of waiting a full interval
+per `MAX_BLOCK_RANGE`. After 3 failed iterations in a row it logs the error
+with a hint, and `/status` shows it.
 
 The distributor → token map is persisted in `DISTRIBUTORS_FILE` so the
 bot can correlate TimeSet events to the right token across restarts.
 Set `BACKFILL_BLOCKS` > 0 on first deploy to backfill the store with
 distributors created before the bot started.
 
-The TimeSet poll matches by event topic across the whole chain (so
-distributors created while the bot was offline are still caught), which
-means unrelated contracts with a colliding event signature get probed
-once via `token()`. Those rejections are remembered in a per-chain
-negative cache (`.non_distributors.<chain>.json`), persisted to disk so
-the bot doesn't re-probe the same contracts on every restart — on busy
-chains this replay was the dominant source of RPC usage. Point
-`STATE_DIR` at a mounted volume so the cache survives redeploys.
+How TimeSet is polled depends on what the RPC allows (`TIMESET_SCAN`):
 
-The Withdrawn poll (which watches for owners pulling funds back) only
-covers *confirmed* distributors — ones tied back to a factory
-`DistributorCreated` event, so their `owner` is known. Contracts the
-TimeSet scan surfaced but couldn't confirm are left out, so false
-positives never inflate the poll's `getLogs` cost. Their TimeSet
-claim-window alerts are unaffected.
+- `auto` (default) first tries matching the event topic across the whole
+  chain, so distributors the bot never saw created (it was offline, they
+  predate `BACKFILL_BLOCKS`, or their factory isn't in `FACTORY_ADDRESS`)
+  are still caught. Unrelated contracts with a colliding event signature
+  get probed once via `token()`; those rejections are remembered in a
+  per-chain negative cache (`.non_distributors.<chain>.json`), persisted to
+  disk so the bot doesn't re-probe the same contracts on every restart.
+  Point `STATE_DIR` at a mounted volume so the cache survives redeploys.
+- Many RPCs, publicnode included, refuse `eth_getLogs` without an address.
+  After 3 refusals in a row the chain switches to polling only the
+  distributors in the store (same as `TIMESET_SCAN=address`), in chunks of
+  `LOGS_ADDRESS_CHUNK` addresses, with TimeSet and Withdrawn fetched by the
+  same `eth_getLogs`. `/status` shows which mode each chain is in. In this
+  mode a distributor is only watched once the bot has seen its
+  `DistributorCreated` event — keep the state on a volume, and use
+  `BACKFILL_BLOCKS` to pick up distributors from before the bot started.
+
+Withdrawn alerts only cover *confirmed* distributors — ones tied back to a
+factory `DistributorCreated` event, so their `owner` is known. Contracts
+the whole-chain TimeSet scan surfaced but couldn't confirm are left out of
+the Withdrawn poll, so false positives never inflate its `getLogs` cost.
+Their TimeSet claim-window alerts are unaffected.
 
 ## Commands
 
@@ -59,7 +81,7 @@ preference with `/lang` or via the menu.
 | `/preview` | Send a sample DistributorCreated and TimeSet alert (with footer buttons) to the current chat. Use it to verify formatting after changing `FOOTER_BTN*` env vars or translations. Sends to the current chat only — does not fan out. |
 | `/interval [value]` | Show or change how often the chain monitor polls. Accepts `30s`, `3m`, `1h`, or a plain number of seconds. With no argument, opens an inline picker. Default is 3 minutes; bounded by `MIN_POLL_INTERVAL` / `MAX_POLL_INTERVAL`. |
 | `/minamount [value]` | Show or change the minimum token amount filter at runtime. Accepts `30000`, `30,000`, `30k`, `1.5m`, or `0` to disable. Applies to new-round, claim-time and withdrawal alerts; persisted across restarts. Seeded from `MIN_TOKEN_AMOUNT`. |
-| `/status` | Factory, chain id, head block, last processed, uptime, current poll interval, min token amount, whitelist size, your language. |
+| `/status` | Factory, chain id, head block, last processed, TimeSet scan mode, failed polls in a row (if any) with the RPC's error, uptime, current poll interval, min token amount, whitelist size, your language. |
 | `/lang` | Switch your language (zh / en). |
 | `/id` | Returns your Telegram user id and the chat id (handy for whitelist setup). |
 | `/help` | Help text. |
@@ -125,7 +147,10 @@ will pick them up out of the box.
    TELEGRAM_WHITELIST=11111111,22222222
    ```
 
-   Optionally override `RPC_URL`, `FACTORY_ADDRESS`, etc.
+   Optionally override `RPC_URL`, `FACTORY_ADDRESS`, etc. Leaving
+   `BSC_RPC_URL` / `RPC_URL` unset uses `https://bsc-rpc.publicnode.com`; if
+   one of them still points at a `bsc-dataseed` node, change or delete it —
+   those nodes reject `eth_getLogs`, so the bot would get no alerts.
 3. **Persist last-processed block across restarts (recommended).** Railway's
    filesystem is ephemeral. Attach a volume to the service (e.g. mounted at
    `/data`) and set:
@@ -160,18 +185,20 @@ All settings are environment variables (see `.env.example`).
 | `TELEGRAM_TOKEN` | — | Bot token (required) |
 | `TELEGRAM_CHAT_ID` | — | Destination chat for alerts (required) |
 | `TELEGRAM_WHITELIST` | — | Comma-separated user IDs allowed to use commands. Empty = open. |
-| `RPC_URL` | BSC public RPC | Any EVM JSON-RPC endpoint. Use `{API_KEY}` placeholder for templating. |
+| `RPC_URL` | `https://bsc-rpc.publicnode.com` | Any EVM JSON-RPC endpoint that serves `eth_getLogs`. Use `{API_KEY}` placeholder for templating. |
 | `RPC_API_KEY` | — | Optional. Substituted into `RPC_URL` wherever `{API_KEY}` appears. |
 | `FACTORY_ADDRESS` | `0x000310fa…EAfD3,0x00306cEF…3FC0` | Factory contract(s) to watch. Comma-separate to track several factories at once. |
 | `POLL_INTERVAL` | `180` | Default seconds between polls. Override at runtime via `/interval`. |
 | `MIN_POLL_INTERVAL` | `5` | Lower bound for `/interval`. |
 | `MAX_POLL_INTERVAL` | `3600` | Upper bound for `/interval`. |
 | `BLOCK_LOOKBACK` | `20` | Blocks to scan on first run when no state file exists |
-| `MAX_BLOCK_RANGE` | `1000` | Cap per `eth_getLogs` call |
+| `MAX_BLOCK_RANGE` | `1000` | Blocks per poll and per `eth_getLogs` call (publicnode: at most `10000`). |
+| `CONFIRMATIONS` | `3` | Only scan blocks at least this many behind the head (reorgs, RPC backends trailing the head). |
 | `MIN_TOKEN_AMOUNT` | `30000` | Initial broadcast threshold (in token units); skip broadcast when funding amount is below this. Override at runtime via `/minamount`. Applies to DistributorCreated, TimeSet and Withdrawn alerts; a TimeSet with an unknown funding amount is treated as 0 and filtered out. `/check` always shows the result. Set to `0` to disable. |
 | `DISTRIBUTORS_FILE` | `.distributors.json` | Where the distributor → token map is persisted. |
 | `BACKFILL_BLOCKS` | `0` | One-shot scan on startup to populate the distributor store with pre-existing distributors. `0` = skip. |
-| `LOGS_ADDRESS_CHUNK` | `100` | Max addresses per `eth_getLogs` call when polling TimeSet. |
+| `TIMESET_SCAN` | `auto` | `auto`: match TimeSet across the whole chain, switching to `address` after 3 refusals from the RPC. `address`: poll only the distributors in the store. |
+| `LOGS_ADDRESS_CHUNK` | `10` | Max addresses per `eth_getLogs` call when polling known distributors (publicnode: at most `10`). |
 | `STATE_FILE` | `.bot_state.json` | Where to persist `last_block` |
 | `DEFAULT_LANG` | `zh` | Default UI language: `zh` or `en`. |
 | `USER_LANG_FILE` | `.user_lang.json` | Where per-user `/lang` choices are stored. |
@@ -204,11 +231,44 @@ Tested URL templates:
 | Ankr | `https://rpc.ankr.com/bsc/{API_KEY}` |
 | GetBlock | `https://go.getblock.io/{API_KEY}` |
 | NodeReal | `https://bsc-mainnet.nodereal.io/v1/{API_KEY}` |
-| Public BSC | `https://bsc-dataseed.bnbchain.org` (no key, rate-limited) |
+| publicnode (default) | `https://bsc-rpc.publicnode.com` (no key) |
+
+### Free BSC RPCs (tested 2026-12)
+
+Tested with the bot's own queries: `DistributorCreated` from the two
+factories, `TimeSet` by topic alone, and `TimeSet` + `Withdrawn` for lists
+of distributor addresses.
+
+| Endpoint (no key) | `eth_getLogs` | Verdict |
+| --- | --- | --- |
+| `https://bsc-rpc.publicnode.com` | ✅ with an address; up to 10 addresses and 10,000 blocks per call; ~6 weeks of history | **Default.** TimeSet switches to known distributors (see above). |
+| `https://bsc-dataseed.binance.org` (BNB Chain's dataseed, like the old default `bsc-dataseed.bnbchain.org`) | ❌ every call: `limit exceeded` | Unusable: no alerts at all. |
+| `bsc.drpc.org` | ⚠️ ranges of at most 100 blocks | Too small for `MAX_BLOCK_RANGE`. |
+| `1rpc.io/bnb` | ⚠️ ranges of at most 50 blocks | Too small. |
+| `rpc-bsc.48.club` | ⚠️ only the latest 250 blocks | Too small. |
+| `bsc.meowrpc.com` | ❌ method not supported | Unusable. |
+| `bsc-mainnet.public.blastapi.io` | ❌ rate-limited | Unusable. |
+
+What publicnode's limits mean for the bot:
+
+- **Addresses are required** (`-32701 Please specify an address`): the
+  whole-chain TimeSet scan is refused, so `TIMESET_SCAN=auto` falls back to
+  polling known distributors. Each poll costs `eth_blockNumber`, one
+  `eth_getLogs` for the factories, and one per `LOGS_ADDRESS_CHUNK`
+  distributors — about 16 calls for 133 distributors.
+- **At most 10 addresses per call**: keep `LOGS_ADDRESS_CHUNK` at `10`. More
+  is refused with HTTP 403.
+- **At most 10,000 blocks per call**: keep `MAX_BLOCK_RANGE` ≤ `10000`.
+- **About 6 weeks of history**: older blocks need a paid token (HTTP 403,
+  `Archive requests require a personal token`). If the saved block cursor is
+  older than that, polls keep failing — send `/skip` to resume from the head.
+  `/check` on a tx older than that (or one that doesn't exist) answers with
+  the same error.
 
 ## Notes
 
-- Free public RPCs throttle `eth_getLogs` — for production, use a paid
-  endpoint via the templates above.
 - The bot decodes ERC-20 metadata via on-chain calls and caches it per
-  token to keep per-event RPC usage low.
+  token to keep per-event RPC usage low. The chain id is cached as well, so
+  each `eth_call` is a single request.
+- BSC is a proof-of-authority chain: the bot adds web3's POA middleware so
+  block timestamps (the time shown in alerts) can be read.
