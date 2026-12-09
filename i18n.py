@@ -348,6 +348,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "It was down for about {span}. Alerts held back meanwhile are being "
             "sent now, except for blocks skipped with /skip."
         ),
+        "rpc_fallback": (
+            "⚠️ <b>[{chain}] Configured RPC refused, switched to a free one</b>\n"
+            "The node in <code>{env}</code> refused the request: <code>{err}</code>\n"
+            "Its API key is most likely wrong, expired or missing. Alerts keep "
+            "coming through <code>{rpc}</code>.\n"
+            "Fix the key in <code>{fix}</code> and redeploy to switch back, or "
+            "delete <code>{env}</code> to stay on the free node."
+        ),
+        "status_rpc_fallback": (
+            "⚠️ <b>RPC:</b> using the free <code>{rpc}</code> "
+            "(<code>{env}</code> was refused)"
+        ),
         "health_idle": (
             "💤 <b>[{chain}] No Boost events for {span}</b>\n"
             "No new token, claim time or withdrawal was seen in that time. It may "
@@ -681,6 +693,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "health_recovered": (
             "✅ <b>[{chain}] 查询已恢复</b>\n"
             "中断了约 {span}。暂停期间的推送正在补发,用 /skip 跳过的区块除外。"
+        ),
+        "rpc_fallback": (
+            "⚠️ <b>[{chain}] 配置的 RPC 节点用不了,已改用免费节点</b>\n"
+            "<code>{env}</code> 里的节点拒绝了请求: <code>{err}</code>\n"
+            "多半是 API key 错了、过期了或者没填。推送照常,现在走的是 "
+            "<code>{rpc}</code>。\n"
+            "修好 <code>{fix}</code> 里的 key 后重新部署就会换回去;想一直用免费节点,"
+            "删掉 <code>{env}</code> 即可。"
+        ),
+        "status_rpc_fallback": (
+            "⚠️ <b>RPC:</b> 已改用免费节点 <code>{rpc}</code>"
+            "(<code>{env}</code> 被拒绝)"
         ),
         "health_idle": (
             "💤 <b>[{chain}] 已经 {span}没有 Boost 事件</b>\n"
