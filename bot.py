@@ -1804,7 +1804,7 @@ def _block_timestamp(ctx: ChainCtx, block_number: int) -> int | None:
 # Events mined longer ago than this are recorded (distributors, claim windows,
 # reminders) but not pushed: after downtime the bot catches up on the blocks
 # it missed, and weeks-old news would read as new. A claim window that hasn't
-# ended yet is still pushed. 0 = push everything.
+# opened yet is still pushed: when it opens is news. 0 = push everything.
 MAX_ALERT_AGE = _duration_env("MAX_ALERT_AGE", "24h")
 
 
@@ -2232,8 +2232,9 @@ def handle_timeset(ctx: ChainCtx, raw_log: LogReceipt) -> None:
                 "threshold=%s tx=%s",
                 ctx.key, distributor, min_amount, tx_hash,
             )
-    # An old claim window is still news while it's open or yet to come.
-    if end_time <= time.time() and _too_old_to_alert(ctx, "TimeSet", block_ts, tx_hash):
+    # An old claim time is still news only while the window has yet to open;
+    # one already open (or over) is old news, and so are its reminders.
+    if start_time <= time.time() and _too_old_to_alert(ctx, "TimeSet", block_ts, tx_hash):
         drop_claim_reminders(ctx, distributor)
         return
 
