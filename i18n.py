@@ -84,6 +84,27 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "🔴 <b>End:</b> {end_time}\n"
             "🔗 <a href=\"{tx_url}\">View transaction</a>"
         ),
+        # Withdrawn: the owner pulled the funds back out of a distributor
+        "withdrawn_alert": (
+            "💸 <b>[{chain_name}] Funds withdrawn</b>\n\n"
+            "🪙 <b>Token:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>Amount:</b> {amount}\n"
+            "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>Recipient:</b> <code>{to_address}</code>\n"
+            "⏱ <b>Time:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">View transaction</a>"
+        ),
+        "withdrawn_hit": (
+            "✅ <b>[{chain_name}] HIT — Funds withdrawn</b>\n\n"
+            "🪙 <b>Token:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>Amount:</b> {amount}\n"
+            "📜 <b>Contract:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>Recipient:</b> <code>{to_address}</code>\n"
+            "⏱ <b>Time:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">View transaction</a>"
+        ),
         "timeset_unknown_token": "Unknown",
         # /check titles still use the old detailed format below
         "alert_title": "🚀 <b>New Distributor Deployed</b>",
@@ -298,6 +319,27 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
             "🟢 <b>开始:</b> {start_time}\n"
             "🔴 <b>结束:</b> {end_time}\n"
+            "🔗 <a href=\"{tx_url}\">查看交易</a>"
+        ),
+        # Withdrawn: owner 从 distributor 撤回了资金
+        "withdrawn_alert": (
+            "💸 <b>[{chain_name}] 撤回资金</b>\n\n"
+            "🪙 <b>代币:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>数量:</b> {amount}\n"
+            "📜 <b>合约:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>接收地址:</b> <code>{to_address}</code>\n"
+            "⏱ <b>时间:</b> {time}\n"
+            "🔗 <a href=\"{tx_url}\">查看交易</a>"
+        ),
+        "withdrawn_hit": (
+            "✅ <b>[{chain_name}] 命中 — 撤回资金</b>\n\n"
+            "🪙 <b>代币:</b> {token_name} ({token_symbol})\n"
+            "💰 <b>数量:</b> {amount}\n"
+            "📜 <b>合约:</b> <code>{token_contract}</code>\n"
+            "🎯 <b>Distributor:</b> <code>{distributor}</code>\n"
+            "📥 <b>接收地址:</b> <code>{to_address}</code>\n"
+            "⏱ <b>时间:</b> {time}\n"
             "🔗 <a href=\"{tx_url}\">查看交易</a>"
         ),
         "timeset_unknown_token": "未知",
